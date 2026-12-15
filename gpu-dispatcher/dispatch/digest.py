@@ -14,7 +14,7 @@ import time
 from dispatch.core import ACTIVE, HOME, SLACK_QUEUE, config, notify
 
 STATE = HOME / "slack_state.json"
-URGENT = {"daemon-error", "alloc", "failed"}
+URGENT = {"daemon-error", "alloc", "failed", "anomaly"}
 
 
 def _state():
@@ -46,7 +46,7 @@ def _cause(msg):
 def _urgent_text(items):
     lines = ["*fwdispatch: needs attention*"]
     for kind, group in collections.OrderedDict(
-            (k, [i for i in items if i["kind"] == k]) for k in ("daemon-error", "alloc", "failed")).items():
+            (k, [i for i in items if i["kind"] == k]) for k in ("daemon-error", "anomaly", "alloc", "failed")).items():
         if not group:
             continue
         if kind == "failed":
@@ -54,6 +54,8 @@ def _urgent_text(items):
             names = ", ".join(sorted({i["msg"].split(":")[0] for i in group})[:4])
             lines.append(f"• {len(group)} job(s) failed for good ({names}{', …' if len(group) > 4 else ''})")
             lines += [f"   – {n}× {c}" for c, n in by.most_common(3)]
+        elif kind == "anomaly":
+            lines += [f"• GPU check: {i['msg'][:140]}" for i in group[:6]]
         elif kind == "alloc":
             lines += [f"• capacity: {i['msg']}" for i in group[:4]]
         else:
@@ -62,53 +64,109 @@ def _urgent_text(items):
     return "\n".join(lines)
 
 
+CAUSE_TEXT = [  # (regex on the failure/event text, plain-English cause)
+    (r"EADDRINUSE|address already in use", "port clash between jobs on one node"),
+    (r"out of memory|OutOfMemory|\boom\b", "out of GPU memory"),
+    (r"CANCELLED|step vanished|Force Terminated|preempt", "stopped or preempted, restarted"),
+    (r"Stale file handle|Input/output|NCCL|No CUDA GPUs|EOFError", "transient cluster/IO error"),
+    (r"Killed|oom-kill", "killed by the host (RAM?)"),
+]
+
+
+def plain_cause(msg):
+    for rx, text in CAUSE_TEXT:
+        if re.search(rx, msg, re.I):
+            return text
+    m = re.search(r":\s*code:\s*(\w+(?:Error|Exception)[^\n]{0,60})", msg)
+    return f"code error: {m.group(1)}" if m else "exited unexpectedly"
+
+
+def _target_steps(cmd):
+    m = re.search(r"--(?:steps|max[-_]steps|iters|max[-_]iter|total[-_]steps)[= ](\d+)", cmd or "")
+    return int(m.group(1)) if m else None
+
+
 def _digest_text(con, since):
+    """Current state first (from the queue + the last on-node inspection), then what changed, in plain English."""
     now = time.time()
-    counts = dict(con.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status").fetchall())
-    run = counts.get("running", 0) + counts.get("starting", 0)
-    head = (f"*fwdispatch digest {_hm(since)}–{_hm(now)}*\n"
-            f"Queue: {run} running · {counts.get('queued', 0)} queued · {counts.get('done', 0)} done"
-            + (f" · {counts['failed']} failed" if counts.get("failed") else "")
-            + (f" · {counts['blocked']} blocked" if counts.get("blocked") else ""))
-    lines = [head]
-    tags = con.execute("SELECT tag, status, COUNT(*) n FROM jobs WHERE tag IS NOT NULL GROUP BY tag, status").fetchall()
-    by_tag = collections.defaultdict(dict)
-    for r in tags:
-        by_tag[r["tag"]][r["status"]] = r["n"]
-    open_tags = [t for t, c in by_tag.items() if any(c.get(s) for s in ("queued", "running", "starting", "blocked"))]
-    if open_tags:
-        lines.append("Progress:")
-        for t in sorted(open_tags):
-            c = by_tag[t]
+    try:
+        ins = json.loads((HOME / "inspect_state.json").read_text())
+    except (OSError, ValueError):
+        ins = {"ts": 0, "jobs": {}}
+    jobs = con.execute("SELECT * FROM jobs").fetchall()
+    running = [j for j in jobs if j["status"] in ACTIVE]
+    long_jobs = [j for j in running if j["grp"] or (j["est_min"] or 0) >= 60]
+    failed_now = [j for j in jobs if j["status"] == "failed" and (j["ended"] or 0) > since]
+    blocked_now = sum(1 for j in jobs if j["status"] == "blocked")
+    anomalies = con.execute("SELECT COUNT(*) FROM events WHERE kind='anomaly' AND ts > ?", (since,)).fetchone()[0]
+    gpus = sum(len(json.loads(a["probe"] or "[]")) for a in con.execute(
+        "SELECT probe FROM allocs WHERE enabled=1 AND state='RUNNING'"))
+    autos = con.execute("SELECT gpu_type FROM allocs WHERE auto=1 AND state='RUNNING'").fetchall()
+    healthy = not failed_now and not blocked_now and not anomalies
+    lines = [f"*fwdispatch · {_hm(since)}–{_hm(now)}*"]
+    check = f"last GPU check {_hm(ins['ts'])}" if ins.get("ts") else "no GPU check yet"
+    lines.append(("✅ All healthy" if healthy else "⚠️ Needs attention") +
+                 f" — {len(long_jobs)} training(s) running on {gpus} GPUs"
+                 + (f" ({len(autos)} auto-acquired: {', '.join(a['gpu_type'] for a in autos)})" if autos else "")
+                 + f"; {check}, {anomalies} anomal{'y' if anomalies == 1 else 'ies'} this window.")
+    if long_jobs:
+        lines.append("Trainings:")
+        rows = []
+        for j in long_jobs:
+            st = ins.get("jobs", {}).get(str(j["id"]), {})
+            step, its, tgt = st.get("step"), st.get("its"), _target_steps(j["cmd"])
+            eta = now + (tgt - step) / its if (step is not None and its and tgt) else None
+            rows.append((eta or 9e18, f"• {j['name']}: " + (f"{step:,}/{tgt:,}" if step is not None and tgt else
+                         f"step {step}" if step is not None else "starting") +
+                         (f" · {its:.2f} it/s" if its else "") + (f" · done ≈{_hm(eta)}" if eta else "") +
+                         (f" · loss {st['loss']}" if st.get("loss") else "")))
+        lines += [r for _, r in sorted(rows)]
+    stage = collections.defaultdict(lambda: collections.Counter())
+    for j in jobs:
+        if ":" in (j["name"] or "") and j["tag"]:
+            stage[(j["tag"], j["name"].rsplit(":", 1)[1])][j["status"]] += 1
+    tags = sorted({t for t, _ in stage})
+    for t in tags:
+        parts = []
+        for (tt, st_name), c in stage.items():
+            if tt != t:
+                continue
             total = sum(c.values())
-            eta = con.execute(f"SELECT MAX(started + est_min * 60) FROM jobs WHERE tag=? AND status IN {ACTIVE} "
-                              "AND est_min IS NOT NULL", (t,)).fetchone()[0]
-            lines.append(f"• {t}: {c.get('done', 0)}/{total} done, {c.get('running', 0)} running"
-                         + (f", longest running job ends ≈{_hm(eta)}" if eta and eta > now else ""))
-    ev = con.execute("SELECT * FROM events WHERE ts > ? ORDER BY ts", (since,)).fetchall()
-    k = collections.defaultdict(list)
+            parts.append(f"{st_name} {c['done']}/{total}" + (f" ({c['running']} running)" if c["running"] else ""))
+        lines.append(f"Evals ({t}): " + " · ".join(sorted(parts)))
+    ev = con.execute("SELECT * FROM events WHERE ts > ? AND kind IN ('failed','retry','preempted','acquire',"
+                     "'release','alloc','stall','anomaly') ORDER BY ts", (since,)).fetchall()
+    status = {j["id"]: j["status"] for j in jobs}
+    resolved, open_ = collections.Counter(), collections.Counter()
+    other = []
     for e in ev:
-        k[e["kind"]].append(e)
-    changes = []
-    if k["done"]:
-        named = [e["msg"].split(" (")[0] for e in k["done"] if ":" not in e["msg"].split(" (")[0]]
-        changes.append(f"✓ {len(k['done'])} finished" + (f" incl. {', '.join(named[:4])}" if named else ""))
-    for kind, label in (("failed", "✗ failed for good"), ("retry", "↻ retried"), ("preempted", "⤺ preempted, requeued")):
-        if k[kind]:
-            by = collections.Counter(_cause(e["msg"]) for e in k[kind]).most_common(2)
-            changes.append(f"{label}: {len(k[kind])} ({'; '.join(f'{n}× {c}' for c, n in by)})")
-    if k["blocked-summary"]:
-        changes.append(f"⚠ blocked: {sum(int(e['msg'].split()[0]) for e in k['blocked-summary'])} job(s) behind "
-                       f"failed dependencies")
-    for kind, label in (("acquire", "⤴"), ("release", "⤵"), ("alloc", "⚡"), ("stall", "⏸")):
-        changes += [f"{label} {e['msg'][:110]}" for e in k[kind][:3]]
-    if changes:
-        lines.append("Since last digest:")
-        lines += [f"• {c}" for c in changes]
-    bad = bool(k["failed"] or k["blocked-summary"] or k["stall"] or k["daemon-error"])
-    lines.append("Bottom line: " + ("needs a look (see above)." if bad else
-                                    "all running as planned." if run else "idle."))
-    return "\n".join(lines), bool(ev) or run > 0
+        if e["kind"] in ("failed", "retry", "preempted"):
+            (open_ if status.get(e["job"]) in ("failed", "blocked") else resolved)[plain_cause(e["msg"])] += 1
+        elif e["kind"] in ("acquire", "release", "alloc"):
+            other.append(re.sub(r"\s*\(job \d+\)|for \d+ waiting job\(s\), max \d+ GiB", "", e["msg"])[:100])
+        else:
+            other.append(f"{e['kind']}: {e['msg'][:100]}")
+    if open_ or failed_now or blocked_now:
+        lines.append("Open problems:")
+        lines += [f"• {n}× {c}" for c, n in open_.most_common(4)]
+        if blocked_now:
+            lines.append(f"• {blocked_now} job(s) blocked behind failed dependencies")
+    if resolved:
+        lines.append("Resolved automatically: " + "; ".join(f"{n}× {c}" for c, n in resolved.most_common(3)) + ".")
+    if other:
+        lines.append("Capacity & checks: " + "; ".join(other[:4]) + ".")
+    if long_jobs:
+        last = max((now + (_target_steps(j["cmd"]) - ins["jobs"][str(j["id"])]["step"]) /
+                    ins["jobs"][str(j["id"])]["its"]) for j in long_jobs
+                   if ins.get("jobs", {}).get(str(j["id"]), {}).get("its") and _target_steps(j["cmd"])
+                   and ins["jobs"][str(j["id"])].get("step") is not None) if any(
+            ins.get("jobs", {}).get(str(j["id"]), {}).get("its") for j in long_jobs) else None
+        bottom = ("on track" if healthy else "running, see open problems") + (
+            f"; last training done ≈{_hm(last)}" if last else "")
+    else:
+        bottom = "idle" if not running else "evals running"
+    lines.append(f"Bottom line: {bottom}.")
+    return "\n".join(lines), bool(ev) or bool(running)
 
 
 def maybe_send(con):

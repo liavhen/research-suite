@@ -19,6 +19,8 @@ from dispatch.core import (ACTIVE, HOME, LOGS, alive, attempt_files, classify, d
                            probe_alloc, read_exit, file_ready)
 from dispatch.core import TERMINAL, last_loss, mark_loss
 from dispatch.digest import maybe_send
+from dispatch.inspect_gpus import inspect
+INSPECT_EVERY, LAST_INSPECT = 15 * 60, [0.0]
 from dispatch.acquire import maybe_acquire, maybe_release
 
 TICK, PROBE_EVERY, RAMP_MIN, MARGIN_GB, MAX_PREEMPT = 20, 60, 5, 3.0, 10
@@ -237,6 +239,9 @@ def main():
             schedule(con, allocs)
             maybe_acquire(con, last_loss())
             maybe_release(con)
+            if time.time() - LAST_INSPECT[0] > INSPECT_EVERY:
+                LAST_INSPECT[0] = time.time()
+                inspect(con)                       # on-node health check (dispatch/inspect_gpus.py)
             maybe_send(con)
             HEARTBEAT.write_text(f"{time.time()}\n")
         except Exception as e:   # noqa: BLE001  keep the daemon alive, but say so

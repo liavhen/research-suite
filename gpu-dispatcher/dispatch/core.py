@@ -172,6 +172,18 @@ def parse_minutes(s):
     return int(d) * 1440 + h * 60 + m + sec / 60
 
 
+def allocated_gpu_idx(jobid):
+    """Set of GPU indices (device minors) Slurm assigned to the allocation, from `scontrol show job -d`; empty if
+    unknown (then every visible GPU is used)."""
+    rc, out, _ = sh(f"scontrol show job -d {jobid}")
+    idx = set()
+    for spec in re.findall(r"GRES=\S*?gpu[^ ]*?\(IDX:([0-9,\-]+)\)", out):
+        for part in spec.split(","):
+            lo, _, hi = part.partition("-")
+            idx.update(range(int(lo), int(hi or lo) + 1))
+    return idx
+
+
 def probe_alloc(con, a):
     """Slurm state + per-GPU memory as seen INSIDE an overlap step (indices = CUDA indices in the step)."""
     rc, out, _ = sh(f"squeue -h -j {a['jobid']} -o '%T|%L|%N'")
@@ -187,15 +199,28 @@ def probe_alloc(con, a):
         gpus = [dict(index=a["step_gpu"], name=a["gpu_type"] or "GPU", used=0.0, total=a["step_mem"] or 80.0,
                      util=0.0)]
     elif state == "RUNNING":
-        q = ("nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu "
-             "--format=csv,noheader,nounits")
+        # Some nodes expose GPUs of OTHER jobs to our steps (leaky device cgroup). Keep only the GPUs Slurm assigned
+        # to this allocation: its GRES IDX list (scontrol -d) = device minors, matched through each GPU's PCI bus.
+        q = ("nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu,pci.bus_id "
+             "--format=csv,noheader,nounits; echo @@MINOR; for d in /proc/driver/nvidia/gpus/*; do "
+             "echo \"$(basename $d) $(grep -i 'Device Minor' $d/information | awk '{print $NF}')\"; done")
         rc, out, err = sh(f"srun --overlap --jobid {a['jobid']} --cpu-bind=none -c1 -n1 bash -c {shlex.quote(q)}",
                           timeout=90)
-        for line in out.strip().splitlines():
+        smi, _, minors_txt = out.partition("@@MINOR")
+        minor = {}
+        for line in minors_txt.split("\n"):
+            f = line.split()
+            if len(f) == 2 and f[1].isdigit():
+                minor[f[0].lower()[-12:]] = int(f[1])
+        owned = allocated_gpu_idx(a["jobid"])
+        for line in smi.strip().splitlines():
             f = [x.strip() for x in line.split(",")]
-            if len(f) == 5 and f[0].isdigit():
+            if len(f) == 6 and f[0].isdigit():
+                m = minor.get(f[5].lower()[-12:])
+                if owned and m is not None and m not in owned:
+                    continue                       # visible but not ours
                 gpus.append(dict(index=int(f[0]), name=f[1], used=float(f[2]) / 1024, total=float(f[3]) / 1024,
-                                 util=float(f[4])))
+                                 util=float(f[4]), minor=m))
     con.execute("UPDATE allocs SET state=?, time_left_min=?, node=?, probe=?, probed=? WHERE name=?",
                 (state, parse_minutes(left), node, json.dumps(gpus), time.time(), a["name"]))
     return gpus
@@ -222,6 +247,8 @@ def launch(con, j, a, gpu):
     """Detached `srun --overlap` step running run_job.sh (writes logs/<id>.exit on exit)."""
     env = json.loads(j["env"] or "{}")
     env.update(FWD_JOB_ID=str(j["id"]), FWD_ATTEMPT=str(j["attempts"] + j["preemptions"]))
+    tag = str(int(time.time() * 1000))
+    env["FWD_LAUNCH_TAG"] = tag
     # torchrun / torch.distributed rendezvous: one port per job, or jobs sharing a node collide on 29500
     port = str(20000 + (j["id"] * 7) % 20000)
     env.setdefault("MASTER_PORT", port)
@@ -231,7 +258,6 @@ def launch(con, j, a, gpu):
     exports = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items())
     inner = f"cd {shlex.quote(j['cwd'])} && export {exports} && {job_cmd(j)}"
     log = LOGS / f"{j['id']}.log"
-    tag = str(int(time.time() * 1000))
     exitf, _ = attempt_files(j, tag)   # fresh name per launch; never stat'ed early (NFS caches negative lookups)
     with open(log, "a") as fh:            # env VALUES are never written to logs (only their names)
         fh.write(f"\n===== fwdispatch attempt {j['attempts'] + j['preemptions'] + 1}  {time.strftime('%F %T')}  "

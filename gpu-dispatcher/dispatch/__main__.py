@@ -14,6 +14,8 @@
   alloc add NAME JOBID [--gpu-type PRO6000] [--max-jobs-per-gpu 4]  |  alloc list  |  alloc enable/disable NAME
   alloc add NAME JOBID --mode step --step-args '--gres=gpu:2' --step-gpu 1 --step-mem 140   (GPU overlap can't see)
   gpus                             last probe per GPU (+ our jobs on it)
+  inspect [--dry]                  on-node check of every GPU: processes vs queue, memory/util, step/it-s/loss
+                                   progress since the last inspect; stray copies of our jobs are scancelled
   acquire [--now]                  free GPUs by type (config "acquire"); --now requests one allocation
   daemon start | stop | status
 """
@@ -183,6 +185,8 @@ def main():
     al.add_argument("--step-gpu", type=int, help="mode step: CUDA index inside that step")
     al.add_argument("--step-mem", type=float, help="mode step: GPU memory in GiB")
     sub.add_parser("gpus")
+    ins = sub.add_parser("inspect")
+    ins.add_argument("--dry", action="store_true", help="report only: no scancel of stray copies, no events")
     aq = sub.add_parser("acquire")
     aq.add_argument("--now", action="store_true", help="request one allocation now (ignores the trigger)")
     dm = sub.add_parser("daemon")
@@ -282,6 +286,11 @@ def main():
             cmd_gpus(con)
     elif a.c == "gpus":
         cmd_gpus(con)
+    elif a.c == "inspect":
+        from dispatch.inspect_gpus import inspect, table
+        rows, problems = inspect(con, act=not a.dry)
+        print(table(rows, problems))
+        print(f"{len(problems)} problem(s)")
     elif a.c == "acquire":
         from dispatch.acquire import cfg, free_gpus, maybe_acquire, ready_unplaced
         from dispatch.gpus import mem_gib, rank

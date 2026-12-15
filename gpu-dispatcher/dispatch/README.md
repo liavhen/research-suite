@@ -43,6 +43,22 @@ fwd submit --spec jobs.json          # many jobs + dependencies at once
 fwd status [--tag cond3]  |  fwd show ID  |  fwd log ID  |  fwd cancel ID  |  fwd events
 ```
 
+## On-node verification (`fwd inspect`; also automatic every 15 min)
+For every GPU of every running allocation, this reads nvidia-smi and the process environment on the node itself, then matches each GPU process to its job by `FWD_JOB_ID` and `FWD_LAUNCH_TAG`. For each job it parses step, it/s and loss from the log tail, and compares progress with the previous inspection.
+
+Flags:
+- `missing`: a running job with no process on its GPU.
+- `duplicate` / `orphan`: a stray copy of our job. Its step is scancelled.
+- `foreign`: a non-fwd process on our GPU. Reported only.
+- `idle`: under 5% utilization twice in a row.
+- `stuck`: 100% utilization with under 1 GiB used.
+- `no-progress`: the step did not advance in 8 min or more.
+- `nan`: the loss is NaN or inf.
+
+Anomalies become `anomaly` events, sent to Slack as a batched urgent alert. Supervisors run `fwd inspect` within minutes of every placement, and report a per-GPU table.
+
+Only GPUs Slurm assigned to the allocation are used or inspected (GRES IDX ↔ device minor via the PCI bus), because some nodes expose other jobs' GPUs to your steps.
+
 ## Failure playbook (automatic)
 | class | detected by (last attempt's log tail / exit) | action |
 |---|---|---|

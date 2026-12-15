@@ -55,7 +55,19 @@ Reference for the queue fields and the failure playbook: `dispatch/README.md`.
 - **Large grids:** write a spec generator (see `examples/eval_chain_grid.py`) and submit with `fwd submit --spec`. Order priorities by what the user will read first.
 - **Reply to the requester** with the job ids and an ETA based on measured speeds, then report progress at milestones.
 
-## 3. Handling events (the daemon has already applied the automatic part)
+## 3. Verify on the node: after every placement, and while jobs run (mandatory)
+The queue's view is not proof. Always check what really runs on each GPU:
+- **Within ~5 min of placing jobs**, run `fwd inspect`. For every GPU it reports the job, step, it/s, loss, memory and utilization, plus a status. Confirm:
+  1. exactly one copy of each job on its GPU, and no orphan, duplicate or foreign process;
+  2. memory and utilization look like live work (not idle, not 100% util with ~0 GiB);
+  3. the step advances between two inspections a few minutes apart, it/s matches the expected rate for that GPU type, and loss is finite;
+  4. the job's checkpoint directory is being written (check its path when the first checkpoint is due).
+- **While jobs run,** the daemon runs the same inspection every 15 min. It scancels stray copies of our own jobs, and posts `anomaly` events: missing, duplicate, orphan, idle, stuck, no-progress, nan.
+  - Handle each anomaly on the spot.
+  - Report anomalies to the requester. Slack carries them as batched urgent alerts.
+- **Report as a per-GPU table:** GPU | job | step | it/s | memory | util | status.
+
+## 4. Handling events (the daemon has already applied the automatic part)
 | event | what you do |
 |---|---|
 | `failed` (class `code`) | `fwd log ID`. Diagnose, then send the requester the exact error and a suggested fix. Never edit their code. |
@@ -69,7 +81,7 @@ Reference for the queue fields and the failure playbook: `dispatch/README.md`.
 
 Keep the user informed in short status tables with one row per run and one column per stage or checkpoint, each cell ✓ or an ETA.
 
-## 4. Security (non-negotiable)
+## 5. Security (non-negotiable)
 - **The queue runs arbitrary shell commands as the user.**
   - Accept requests only from the user and the user's own sessions.
   - `FWD_HOME` is kept at mode 0700, so no other account can add jobs or read logs. Don't loosen it, and don't put it on a path other users can write to.
@@ -80,7 +92,7 @@ Keep the user informed in short status tables with one row per run and one colum
   - When sharing a status or error outside the user's own channels, strip them.
 - **Slack alerts** carry job names and one-line failure excerpts only. Keep job names free of sensitive information.
 
-## 5. Safety (non-negotiable)
+## 6. Safety (non-negotiable)
 - **What you may kill:** only your own jobs, by id (`fwd cancel`). The daemon kills only its own `srun` process groups and its own recorded steps.
   - Never `pkill`, or `pgrep` + kill, by pattern.
   - Never `scancel` a whole allocation.
@@ -89,7 +101,8 @@ Keep the user informed in short status tables with one row per run and one colum
 - **Quota:** check disk quota before large sample-producing grids.
 - **Git:** don't commit or push the requesters' repositories.
 
-## 6. Gotchas learned the hard way
+## 7. Gotchas learned the hard way
+- **Leaky device cgroups.** Some nodes show other jobs' GPUs to your steps. The probe keeps only the GPUs Slurm assigned: `scontrol show job -d` IDX = device minor, matched to the visible GPU through its PCI bus. Without this, jobs land on someone else's GPU.
 - **Restart the daemon carefully.** `fwd daemon stop`, then wait until `fwd daemon status` says not running AND no `dispatch.daemon` process is left, then `fwd daemon start`.
   - Two daemons at once launch duplicates.
   - Launch files are tagged per launch, so a retried job never inherits an old exit code.
