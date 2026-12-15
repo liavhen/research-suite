@@ -105,8 +105,11 @@ def overflow_active(con):
     if len(old) < c["overflow_jobs"]:
         return False
     autos = con.execute("SELECT COUNT(*) FROM allocs WHERE auto=1").fetchone()[0]
-    stuck = not c["enabled"] or autos >= c["max_auto"] or time.time() - ACQ["none_found"] < 15 * 60
-    return stuck
+    pending = con.execute("SELECT COUNT(*) FROM allocs WHERE auto=1 AND (state IS NULL OR state='PENDING')"
+                          ).fetchone()[0]
+    if pending:
+        return False                                  # capacity is on its way: don't co-locate yet
+    return not c["enabled"] or autos >= c["max_auto"] or time.time() - ACQ["none_found"] < 15 * 60
 
 
 def maybe_acquire(con, last_loss, force_type=None):

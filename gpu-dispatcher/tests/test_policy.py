@@ -135,6 +135,18 @@ class PolicyTest(unittest.TestCase):
         self.dae.schedule(self.con, self.allocs())
         self.assertEqual(self.launched, [])                               # trainings stay alone
 
+    def test_no_overflow_while_a_request_is_pending(self):
+        self.alloc("pro_a", gpus=1)
+        t = self.job("train", exclusive=1, gpu_mem=40, status="running")
+        self.con.execute("UPDATE jobs SET alloc='pro_a', gpu=0, started=? WHERE id=?", (time.time() - 3600, t))
+        for i in range(6):
+            self.job(f"eval{i}", age_min=45)
+        self.acq.ACQ["none_found"] = time.time()
+        self.con.execute("INSERT INTO allocs (name, jobid, gpu_type, enabled, auto, state) "
+                         "VALUES ('auto-L40-1', '1', 'L40', 1, 1, 'PENDING')")
+        self.dae.schedule(self.con, self.allocs())
+        self.assertEqual(self.launched, [])
+
     def test_evals_go_to_free_pool_gpu_not_training_gpu(self):
         self.alloc("pro_a", gpus=1)
         self.alloc("evalbox", gpus=1, auto=1)
