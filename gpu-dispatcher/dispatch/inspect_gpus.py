@@ -68,7 +68,8 @@ def inspect(con, act=True):
     now = time.time()
     jobs = {j["id"]: j for j in con.execute(f"SELECT * FROM jobs WHERE status IN {ACTIVE}")}
     rows, problems, seen_jobs, state = [], [], {}, {"ts": now, "jobs": {}, "idle": {}, "stuck": {}}
-    for a in con.execute("SELECT * FROM allocs WHERE enabled=1 AND state='RUNNING'"):
+    for a in con.execute(f"SELECT * FROM allocs WHERE state='RUNNING' AND (enabled=1 OR name IN "
+                         f"(SELECT alloc FROM jobs WHERE status IN {ACTIVE}))"):   # held allocs with jobs too
         if a["mode"] == "step":
             continue                   # reachable only by a blocking regular step: not probed
         rc, out, _ = sh(f"srun --overlap --jobid {a['jobid']} --cpu-bind=none -c1 -n1 bash -c {shlex.quote(PROBE)}",
