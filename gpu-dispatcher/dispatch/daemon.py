@@ -19,6 +19,7 @@ from dispatch.core import (ACTIVE, HOME, LOGS, alive, attempt_files, classify, d
                            probe_alloc, read_exit, file_ready)
 from dispatch.core import TERMINAL, last_loss, mark_loss
 from dispatch.digest import maybe_send
+from dispatch.gpus import rank as gpu_rank
 from dispatch.inspect_gpus import inspect
 INSPECT_EVERY, LAST_INSPECT = 15 * 60, [0.0]
 from dispatch.acquire import maybe_acquire, maybe_release, overflow_active, unblock_partition
@@ -202,10 +203,12 @@ def schedule(con, allocs):
             if free >= j["gpu_mem"]:
                 # prefer GPUs WITHOUT an exclusive job (the eval pool); a guest slot beside a training only if no
                 # pool GPU fits. Then most free memory.
-                fits.append((0 if v["excl"] else 1, free, an, gi))
+                # 1) a GPU without an exclusive job (eval pool) over a guest slot; 2) the faster GPU type
+                # (generic ranking); 3) most free memory
+                fits.append((0 if v["excl"] else 1, -gpu_rank(v["name"] or v["type"]), free, an, gi))
         if not fits:
             continue
-        _, free, an, gi = max(fits)
+        _, _, free, an, gi = max(fits)
         PROCS[j["id"]] = launch(con, j, allocs[an], gi)
         take_token(j)
         v = view[(an, gi)]
@@ -218,6 +221,29 @@ def schedule(con, allocs):
         v["n"] += 1
         v["used"] += j["gpu_mem"]
         v["excl"] |= bool(j["exclusive"])
+
+
+IDLE_SINCE, IDLE_ALERTED, IDLE_ALERT_S = {}, {}, 300
+
+
+def idle_alerts(con, allocs):
+    """Zero-idle check, every tick: alert when a GPU we hold has no job for > 5 min while a ready queued job of a
+    fitting type is waiting (placement constraints, tokens or a bug are keeping it idle)."""
+    from dispatch.acquire import ready_unplaced
+    view = gpu_view(con, allocs)
+    _, _, waiting = ready_unplaced(con)
+    now = time.time()
+    for key, v in view.items():
+        if v["n"] > 0:
+            IDLE_SINCE.pop(key, None)
+            continue
+        since = IDLE_SINCE.setdefault(key, now)
+        fit = [j for j in waiting if (not j["gpu_type"] or j["gpu_type"].lower() in (v["type"] + v["name"]).lower())
+               and v["total"] - v["used"] - MARGIN_GB >= j["gpu_mem"]]
+        if fit and now - since > IDLE_ALERT_S and now - IDLE_ALERTED.get(key, 0) > 3600:
+            IDLE_ALERTED[key] = now
+            event(con, "anomaly", f"idle-gpu: {key[0]}:{key[1]} idle {(now - since) / 60:.0f} min while {len(fit)} "
+                  f"ready job(s) could run there (e.g. #{fit[0]['id']} {fit[0]['name']})", fit[0]["id"], slack=True)
 
 
 def main():
@@ -249,6 +275,7 @@ def main():
             reconcile(con, allocs)
             block_orphans(con)
             schedule(con, allocs)
+            idle_alerts(con, allocs)
             maybe_acquire(con, last_loss())
             maybe_release(con)
             if time.time() - LAST_INSPECT[0] > INSPECT_EVERY:

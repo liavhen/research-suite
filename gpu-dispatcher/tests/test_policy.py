@@ -196,6 +196,16 @@ class PolicyTest(unittest.TestCase):
         self.acq.maybe_acquire(self.con, last_loss=time.time())
         self.assertTrue(any("gpu:H200:1" in x and "-p public" in x for x in self.cl.submitted))
 
+    def test_eval_prefers_faster_gpu_type_in_pool(self):
+        for name, typ, total in (("slow", "L40", 48.0), ("fast", "PRO6000", 96.0)):
+            probe = [dict(index=0, name=typ, used=0.0, total=total, util=0.0)]
+            self.con.execute("INSERT INTO allocs (name, jobid, gpu_type, enabled, max_jobs_per_gpu, mode, probe, "
+                             "state, time_left_min, auto) VALUES (?,?,?,1,4,'overlap',?,'RUNNING',1e9,1)",
+                             (name, name, typ, json.dumps(probe)))
+        self.job("eval0", age_min=1)
+        self.dae.schedule(self.con, self.allocs())
+        self.assertEqual(self.launched[0][1], "fast")
+
     def test_evals_go_to_free_pool_gpu_not_training_gpu(self):
         self.alloc("pro_a", gpus=1)
         self.alloc("evalbox", gpus=1, auto=1)
