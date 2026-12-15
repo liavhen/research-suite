@@ -225,6 +225,20 @@ class PolicyTest(unittest.TestCase):
         self.assertNotIn("tier3_eval", names)            # lower tier may not refill it
         self.assertNotIn("train_h200", names)            # GPU not empty yet
 
+    def test_freed_gpu_goes_to_training_while_higher_priority_eval_uses_pool(self):
+        for name, typ, total in (("freed", "PRO6000", 96.0), ("pool", "L40", 48.0)):
+            probe = [dict(index=0, name=typ, used=0.0, total=total, util=0.0)]
+            self.con.execute("INSERT INTO allocs (name, jobid, gpu_type, enabled, max_jobs_per_gpu, mode, probe, "
+                             "state, time_left_min, auto) VALUES (?,?,?,1,4,'overlap',?,'RUNNING',1e9,0)",
+                             (name, name, typ, json.dumps(probe)))
+        ev = self.job("eval_12step", age_min=1)
+        tr = self.job("noise_train", age_min=1, exclusive=1, gpu_mem=50)
+        self.con.execute("UPDATE jobs SET priority=105 WHERE id=?", (ev,))
+        self.con.execute("UPDATE jobs SET priority=104, gpu_type='PRO6000' WHERE id=?", (tr,))
+        self.dae.schedule(self.con, self.allocs())
+        self.assertIn(("eval_12step", "pool", 0), self.launched)
+        self.assertIn(("noise_train", "freed", 0), self.launched)
+
     def test_evals_go_to_free_pool_gpu_not_training_gpu(self):
         self.alloc("pro_a", gpus=1)
         self.alloc("evalbox", gpus=1, auto=1)

@@ -172,6 +172,27 @@ def schedule(con, allocs):
         if j["token"]:
             tokens[j["token"]] = tokens.get(j["token"], 0) + 1
 
+    def basic_ok(j, v):
+        return (not j["gpu_type"] or j["gpu_type"].lower() in (v["type"] + v["name"]).lower()) and \
+            (j["est_min"] or 0) <= (v["left"] or 0)
+
+    # Pass 1 -- reservations. Each waiting exclusive job (priority order) claims one GPU: an empty one it fits now,
+    # else the busy one that empties soonest. Lower/equal-priority jobs never use a claimed GPU; higher-priority jobs
+    # use it only when no other GPU fits. So a training gets the next GPU that frees, and strict tiers hold.
+    reserv = {}
+    for j in queue:
+        if j["kind"] != "gpu" or not j["exclusive"]:
+            continue
+        cands = []
+        for k, v in view.items():
+            if k in reserv or v["excl"] or not basic_ok(j, v) or v["total"] - MARGIN_GB < j["gpu_mem"]:
+                continue
+            if j["grp"] and j["grp"] in v["groups"]:
+                continue
+            cands.append((v["n"] > 0 or v["used"] > 3, v["n"], -gpu_rank(v["name"] or v["type"]), k))
+        if cands:
+            reserv[min(cands)[3]] = (j["id"], j["priority"])
+
     cpu_busy = {a: 0 for a in allocs}
     for r in con.execute(f"SELECT alloc, cpus FROM jobs WHERE status IN {ACTIVE} AND kind='cpu'"):
         cpu_busy[r["alloc"]] = cpu_busy.get(r["alloc"], 0) + 1
@@ -187,17 +208,13 @@ def schedule(con, allocs):
                 take_token(j)
                 cpu_busy[a["name"]] = cpu_busy.get(a["name"], 0) + 1
             continue
-        fits, would_fit = [], []
+        fits = []
         for (an, gi), v in view.items():
-            if v.get("reserved") and v["reserved"] != j["id"]:
-                continue                                  # held for a higher-priority exclusive job
-            if j["gpu_type"] and j["gpu_type"].lower() not in (v["type"] + v["name"]).lower():
+            r = reserv.get((an, gi))
+            if r and r[0] != j["id"] and j["priority"] <= r[1]:
+                continue                                  # held for an exclusive job of equal/higher priority
+            if not basic_ok(j, v):
                 continue
-            if (j["est_min"] or 0) > (v["left"] or 0):
-                continue
-            if (j["exclusive"] and not v["excl"] and v["n"] > 0 and not v.get("reserved")
-                    and v["total"] - MARGIN_GB >= j["gpu_mem"] and not (j["grp"] and j["grp"] in v["groups"])):
-                would_fit.append((v["n"], -gpu_rank(v["name"] or v["type"]), an, gi))   # fits once emptied
             if v["n"] >= v["cap"]:
                 continue
             if v["excl"] and not (overflow and not j["exclusive"] and v["n"] < 2 and not v.get("guest")):
@@ -208,17 +225,14 @@ def schedule(con, allocs):
             if j["exclusive"] and (v["n"] > 0 or v["used"] > 3):
                 continue
             if free >= j["gpu_mem"]:
-                # prefer GPUs WITHOUT an exclusive job (the eval pool); a guest slot beside a training only if no
-                # pool GPU fits. Then most free memory.
-                # 1) a GPU without an exclusive job (eval pool) over a guest slot; 2) the faster GPU type
-                # (generic ranking); 3) most free memory
-                fits.append((0 if v["excl"] else 1, -gpu_rank(v["name"] or v["type"]), free, an, gi))
+                # 1) not a GPU reserved for someone else (a higher-priority job uses one only if nothing else fits)
+                # 2) a GPU without an exclusive job (eval pool) over a guest slot; 3) the faster GPU type
+                # (generic ranking); 4) most free memory
+                fits.append((0 if r and r[0] != j["id"] else 1, 0 if v["excl"] else 1,
+                             -gpu_rank(v["name"] or v["type"]), free, an, gi))
         if not fits:
-            if would_fit:          # reserve the GPU that empties soonest: lower-priority jobs may not refill it
-                _, _, an, gi = min(would_fit)
-                view[(an, gi)]["reserved"] = j["id"]
             continue
-        _, _, free, an, gi = max(fits)
+        _, _, _, free, an, gi = max(fits)
         PROCS[j["id"]] = launch(con, j, allocs[an], gi)
         take_token(j)
         v = view[(an, gi)]
