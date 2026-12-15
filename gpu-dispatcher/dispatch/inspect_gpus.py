@@ -147,7 +147,8 @@ def inspect(con, act=True):
                                                     f"{(now - pj['ts']) / 60:.0f} min", j["id"]))
                 st["launch"] = j["launch_tag"]
             rows.append(row)
-    STATE.write_text(json.dumps(state))
+    if act:                         # a --dry (manual) look must not change the daemon's comparison baseline
+        STATE.write_text(json.dumps(state))
     for kind, msg, jid in problems:
         if act:
             event(con, "anomaly", f"{kind}: {msg}", jid, slack=kind not in ("foreign",))
