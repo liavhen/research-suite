@@ -60,7 +60,7 @@ For each **headline claim** (the 2–4 claims in abstract/intro that the paper's
 
 Theory claims: state what is proved, under which assumptions, and whether those assumptions hold in the experiments.
 
-## 4. Write the digest (in chat, ~250–400 words excluding the table)
+## 4. Write the digest (in chat, ~200–300 words excluding the table; be terse everywhere)
 
 ```markdown
 # <Title>
@@ -76,8 +76,8 @@ Theory claims: state what is proved, under which assumptions, and whether those 
 
 **Main message.** 1–2 sentences: the single idea the paper wants you to leave with.
 
-**Contributions.** ≤4 bullets, each tagged [method] [theory] [empirical] [dataset] [system];
-mark incremental ones "(incremental: X + Y)".
+**Contributions.** ≤3 bullets, one line each, no numbers (they belong in the table); tag each
+[method] [theory] [empirical] [dataset] [system]; mark incremental ones "(incremental: X + Y)".
 
 **Key insight.** 2–3 bullets on *why* it works, the mechanism rather than the recipe. Add the one key
 equation only if the idea cannot be stated without it.
@@ -86,8 +86,12 @@ equation only if the idea cannot be stated without it.
 | Claim | Evidence (numbers, where) | Holds? | Strength |
 |---|---|---|---|
 
-**Credibility.** 2–4 bullets: review status, rigor (seeds / error bars / baseline fairness / scale),
-reproducibility (code, details), red flags. End with **High / Medium / Low** and the reason in one line.
+≤3 rows (the headline claims only). Evidence: the key number(s) + location. Strength: ≤15 words,
+the single most important caveat; push further detail into Credibility, don't repeat it there.
+
+**Credibility.** Exactly 2 bullets: (1) rigor and reproducibility (seeds / error bars / baseline
+fairness / scale / code); (2) red flags not already stated in the table. Then **High / Medium / Low**
+and the reason in one line.
 
 **Limitations.** Stated by the authors, then unstated ones marked "(my read)". ≤4 bullets total.
 
