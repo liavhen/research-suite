@@ -200,10 +200,12 @@ def schedule(con, allocs):
             if j["exclusive"] and (v["n"] > 0 or v["used"] > 3):
                 continue
             if free >= j["gpu_mem"]:
-                fits.append((free, an, gi))
+                # prefer GPUs WITHOUT an exclusive job (the eval pool); a guest slot beside a training only if no
+                # pool GPU fits. Then most free memory.
+                fits.append((0 if v["excl"] else 1, free, an, gi))
         if not fits:
             continue
-        free, an, gi = max(fits)
+        _, free, an, gi = max(fits)
         PROCS[j["id"]] = launch(con, j, allocs[an], gi)
         take_token(j)
         v = view[(an, gi)]
