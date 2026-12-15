@@ -14,7 +14,8 @@ Everything cluster-specific comes from $FWD_HOME/config.json (nothing here is cl
     "partitions": [{"name": "fast", "account": "lab"}, {"name": "public"}],   # tried in this order
     "cpus": 8, "mem": "64G", "time": "3-00:00:00",
     "max_auto_allocs": 4, "pending_timeout_min": 5, "idle_release_min": 30,
-    "skip_types": ["mig"]               # substrings of types never requested (MIG slices, display GPUs)
+    "skip_types": ["mig"],              # substrings of types never requested (MIG slices, display GPUs)
+    "exclude_nodes": []                 # nodes never requested (e.g. GPU isolation/mapping broken there)
   }
 Allocations are held by `sbatch --wrap 'sleep infinity'` with ONE GPU each (an overlap step then sees exactly that
 GPU), job name fwd-auto, and registered as allocs with auto=1. Only auto=1 allocations are ever released.
@@ -64,7 +65,8 @@ def cfg():
                 parts=c.get("partitions") or [], cpus=int(c.get("cpus", 8)), memory=c.get("mem", "64G"),
                 tlimit=c.get("time", "3-00:00:00"), max_auto=int(c.get("max_auto_allocs", 4)),
                 pend_min=float(c.get("pending_timeout_min", 5)), idle_min=float(c.get("idle_release_min", 30)),
-                skip=c.get("skip_types", ["mig"]), backlog_min=float(c.get("backlog_min", 10)),
+                skip=c.get("skip_types", ["mig"]), exclude=c.get("exclude_nodes", []),
+                backlog_min=float(c.get("backlog_min", 10)),
                 overflow=bool(c.get("overflow", False)), overflow_min=float(c.get("overflow_min", 30)),
                 overflow_jobs=int(c.get("overflow_jobs", 20)))
 
@@ -198,7 +200,8 @@ def maybe_acquire(con, last_loss, force_type=None):
             if free.get((p["name"], t), 0) <= 0 or _blocks().get(p["name"], 0) > time.time():
                 continue
             acct = f"-A {p['account']} " if p.get("account") else ""
-            rc, out, err = sh(f"sbatch --parsable -p {p['name']} {acct}--gres=gpu:{t}:1 -c {c['cpus']} "
+            excl = f"--exclude={','.join(c['exclude'])} " if c["exclude"] else ""
+            rc, out, err = sh(f"sbatch --parsable -p {p['name']} {acct}{excl}--gres=gpu:{t}:1 -c {c['cpus']} "
                               f"--mem={c['memory']} -t {c['tlimit']} -J fwd-auto -o /dev/null --wrap 'sleep infinity'")
             jid = out.strip().split(";")[0]
             if rc or not jid.isdigit():

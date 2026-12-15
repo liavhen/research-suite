@@ -123,6 +123,8 @@ Keep the user informed in short status tables with one row per run and one colum
 - **Git:** don't commit or push the requesters' repositories.
 
 ## 7. Gotchas learned the hard way
+- **Never `scancel` an allocation by its raw job id.** Use `fwd alloc release NAME`, which refuses while a job runs there. A pending request can start in the seconds between your check and your cancel; this killed a resumed training once.
+- **Some nodes are broken for us:** a GPU busy with someone else despite Slurm assigning it, or steps rejected ("Invalid node name"). Release that allocation and add the node to `acquire.exclude_nodes`.
 - **Leaky device cgroups.** Some nodes show other jobs' GPUs to your steps. The probe keeps only the GPUs Slurm assigned: `scontrol show job -d` IDX = device minor, matched to the visible GPU through its PCI bus. Without this, jobs land on someone else's GPU.
 - **Restart the daemon carefully.** `fwd daemon stop`, then wait until `fwd daemon status` says not running AND no `dispatch.daemon` process is left, then `fwd daemon start`.
   - Two daemons at once launch duplicates.
