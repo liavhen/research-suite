@@ -67,7 +67,7 @@ def inspect(con, act=True):
         pass
     now = time.time()
     jobs = {j["id"]: j for j in con.execute(f"SELECT * FROM jobs WHERE status IN {ACTIVE}")}
-    rows, problems, seen_jobs, state = [], [], {}, {"ts": now, "jobs": {}, "idle": {}}
+    rows, problems, seen_jobs, state = [], [], {}, {"ts": now, "jobs": {}, "idle": {}, "stuck": {}}
     for a in con.execute("SELECT * FROM allocs WHERE enabled=1 AND state='RUNNING'"):
         if a["mode"] == "step":
             continue                   # reachable only by a blocking regular step: not probed
@@ -125,15 +125,19 @@ def inspect(con, act=True):
                 state["idle"][key] = {"n": n, "ids": ids}
                 if n >= 2:
                     problems.append(("idle", f"{key}: {util:.0f}% util with {len(expected)} job(s) on it", None))
-            if util >= 99 and used < 1:
-                problems.append(("stuck", f"{key}: 100% util but {used:.1f} GiB used", None))
+            if util >= 99 and used < 1:                    # stuck only if seen twice (a job may be exiting)
+                state.setdefault("stuck", {})[key] = prev.get("stuck", {}).get(key, 0) + 1
+                if state["stuck"][key] >= 2:
+                    problems.append(("stuck", f"{key}: 100% util but {used:.1f} GiB used", None))
             for j in expected:
                 st = _log_stats(j["id"])
                 pj = prev.get("jobs", {}).get(str(j["id"]), {})
                 st["ts"] = now
                 state["jobs"][str(j["id"])] = st
                 row["jobs"].append((j, st))
-                if j["id"] not in seen_jobs and now - (j["started"] or now) > 300:
+                still = con.execute("SELECT status FROM jobs WHERE id=?", (j["id"],)).fetchone()
+                if j["id"] not in seen_jobs and now - (j["started"] or now) > 300 and still and \
+                        still[0] in ACTIVE:                # re-check: it may have finished during the probe
                     problems.append(("missing", f"{key}: #{j['id']} {j['name']} has no process on its GPU", j["id"]))
                 if st.get("loss") in ("nan", "inf", "-inf") or (st.get("loss") or "").lower() in ("nan", "inf"):
                     problems.append(("nan", f"#{j['id']} {j['name']}: loss {st['loss']}", j["id"]))
