@@ -10,6 +10,7 @@ Failure playbook (per finished attempt with a non-zero exit, classified from the
 A job fails for good when attempts reach max_attempts. Every failure posts an event (+ Slack for terminal ones).
 """
 import json
+import re
 import os
 import socket
 import sys
@@ -17,7 +18,7 @@ import time
 
 from dispatch.core import (ACTIVE, HOME, LOGS, alive, attempt_files, classify, db, event, kill_job, launch,
                            probe_alloc, read_exit, file_ready)
-from dispatch.core import TERMINAL, last_loss, mark_loss, type_ok
+from dispatch.core import TERMINAL, last_loss, mark_loss, sh, type_ok
 from dispatch.digest import maybe_send
 from dispatch.gpus import rank as gpu_rank
 from dispatch.inspect_gpus import inspect
@@ -166,7 +167,11 @@ def schedule(con, allocs):
         if r["rs"] not in TERMINAL:
             tokens[r["token"]] = tokens.get(r["token"], 0) + 1
 
+    disk_full = disk_guard_tripped(con)            # pause new file-producing (token) jobs, don't fail them
+
     def token_ok(j):
+        if j["token"] and disk_full:
+            return False
         return not j["token"] or tokens.get(j["token"], 0) < (j["token_limit"] or 1)
 
     def take_token(j):
@@ -247,6 +252,30 @@ def schedule(con, allocs):
         v["n"] += 1
         v["used"] += j["gpu_mem"]
         v["excl"] |= bool(j["exclusive"])
+
+
+DISK = {"ts": 0.0, "gb": None, "tripped": False}
+
+
+def disk_guard_tripped(con):
+    """config "disk_guard": {"usage_cmd": "<prints used GB first>", "pause_above_gb": N, "every_s": 300}.
+    While used > N, jobs holding a token (they write files until their chain ends) are not started."""
+    from dispatch.core import config
+    g = config().get("disk_guard") or {}
+    if not g.get("usage_cmd"):
+        return False
+    if time.time() - DISK["ts"] > g.get("every_s", 300):
+        DISK["ts"] = time.time()
+        rc, out, _ = sh(g["usage_cmd"], timeout=120)
+        m = re.search(r"(\d+(?:\.\d+)?)", out or "")
+        if rc == 0 and m:
+            DISK["gb"] = float(m.group(1))
+            was, DISK["tripped"] = DISK["tripped"], DISK["gb"] > float(g["pause_above_gb"])
+            if DISK["tripped"] != was:
+                event(con, "anomaly" if DISK["tripped"] else "disk",
+                      f"disk {DISK['gb']:.0f} GB {'>' if DISK['tripped'] else '<='} {g['pause_above_gb']} GB: "
+                      f"new file-producing jobs {'paused' if DISK['tripped'] else 'resumed'}", slack=DISK["tripped"])
+    return DISK["tripped"]
 
 
 IDLE_SINCE, IDLE_ALERTED, IDLE_ALERT_S = {}, {}, 300
