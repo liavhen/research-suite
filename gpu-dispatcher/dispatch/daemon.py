@@ -187,11 +187,18 @@ def schedule(con, allocs):
                 take_token(j)
                 cpu_busy[a["name"]] = cpu_busy.get(a["name"], 0) + 1
             continue
-        fits = []
+        fits, would_fit = [], []
         for (an, gi), v in view.items():
+            if v.get("reserved") and v["reserved"] != j["id"]:
+                continue                                  # held for a higher-priority exclusive job
             if j["gpu_type"] and j["gpu_type"].lower() not in (v["type"] + v["name"]).lower():
                 continue
-            if (j["est_min"] or 0) > (v["left"] or 0) or v["n"] >= v["cap"]:
+            if (j["est_min"] or 0) > (v["left"] or 0):
+                continue
+            if (j["exclusive"] and not v["excl"] and v["n"] > 0 and not v.get("reserved")
+                    and v["total"] - MARGIN_GB >= j["gpu_mem"] and not (j["grp"] and j["grp"] in v["groups"])):
+                would_fit.append((v["n"], -gpu_rank(v["name"] or v["type"]), an, gi))   # fits once emptied
+            if v["n"] >= v["cap"]:
                 continue
             if v["excl"] and not (overflow and not j["exclusive"] and v["n"] < 2 and not v.get("guest")):
                 continue
@@ -207,6 +214,9 @@ def schedule(con, allocs):
                 # (generic ranking); 3) most free memory
                 fits.append((0 if v["excl"] else 1, -gpu_rank(v["name"] or v["type"]), free, an, gi))
         if not fits:
+            if would_fit:          # reserve the GPU that empties soonest: lower-priority jobs may not refill it
+                _, _, an, gi = min(would_fit)
+                view[(an, gi)]["reserved"] = j["id"]
             continue
         _, _, free, an, gi = max(fits)
         PROCS[j["id"]] = launch(con, j, allocs[an], gi)

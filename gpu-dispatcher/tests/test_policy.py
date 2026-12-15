@@ -206,6 +206,25 @@ class PolicyTest(unittest.TestCase):
         self.dae.schedule(self.con, self.allocs())
         self.assertEqual(self.launched[0][1], "fast")
 
+    def test_strict_tiers_reserve_gpu_for_waiting_exclusive_job(self):
+        probe = [dict(index=0, name="H200", used=10.0, total=140.0, util=50.0)]
+        self.con.execute("INSERT INTO allocs (name, jobid, gpu_type, enabled, max_jobs_per_gpu, mode, probe, state, "
+                         "time_left_min, auto) VALUES ('h', 'h', 'H200', 1, 4, 'overlap', ?, 'RUNNING', 1e9, 1)",
+                         (json.dumps(probe),))
+        t1 = self.job("tier1_eval_running", status="running")
+        self.con.execute("UPDATE jobs SET alloc='h', gpu=0, started=?, priority=105 WHERE id=?", (time.time() - 600, t1))
+        q1 = self.job("tier1_eval_queued", age_min=1)
+        tr = self.job("train_h200", age_min=1, exclusive=1, gpu_mem=50)
+        lo = self.job("tier3_eval", age_min=1)
+        self.con.execute("UPDATE jobs SET priority=105 WHERE id=?", (q1,))
+        self.con.execute("UPDATE jobs SET priority=100, gpu_type='H200' WHERE id=?", (tr,))
+        self.con.execute("UPDATE jobs SET priority=85 WHERE id=?", (lo,))
+        self.dae.schedule(self.con, self.allocs())
+        names = [l[0] for l in self.launched]
+        self.assertIn("tier1_eval_queued", names)        # higher tier still uses the GPU
+        self.assertNotIn("tier3_eval", names)            # lower tier may not refill it
+        self.assertNotIn("train_h200", names)            # GPU not empty yet
+
     def test_evals_go_to_free_pool_gpu_not_training_gpu(self):
         self.alloc("pro_a", gpus=1)
         self.alloc("evalbox", gpus=1, auto=1)
