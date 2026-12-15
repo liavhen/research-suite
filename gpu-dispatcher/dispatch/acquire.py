@@ -4,7 +4,9 @@ Slurm for a new 1-GPU allocation of the best free GPU type; release such auto-ac
 Everything cluster-specific comes from $FWD_HOME/config.json (nothing here is cluster-specific):
   "acquire": {
     "enabled": true,
-    "trigger": "preemption",            # "preemption": only after capacity was lost; "always": whenever jobs wait
+    "trigger": "backlog",               # "backlog" (default): ready jobs waited > backlog_min, or capacity was lost;
+                                        # "preemption": only after capacity was lost; "always": whenever jobs wait
+    "backlog_min": 10, "overflow_min": 30, "overflow_jobs": 20,   # see overflow_active()
     "window_h": 12,                     # how long after a loss the trigger stays armed
     "gpu_priority": [],                 # optional override, first = most wanted; default: dispatch/gpus.py RANK
     "gpu_mem_gib": {"A100": 80},        # optional per-type memory override (default: dispatch/gpus.py)
@@ -17,13 +19,16 @@ Allocations are held by `sbatch --wrap 'sleep infinity'` with ONE GPU each (an o
 GPU), job name fwd-auto, and registered as allocs with auto=1. Only auto=1 allocations are ever released.
 """
 import json
+import os
 import re
 import time
 
 from dispatch.core import ACTIVE, config, event, file_ready, sh
 from dispatch.gpus import mem_gib, rank
 
+ACQ = {"none_found": 0.0}   # last time an armed acquisition found nothing it may request
 COOLDOWN = {}   # gpu type -> time until which we don't retry it (its request stayed pending)
+PART_BLOCK = {}  # partition -> time until which we don't request there (hit a per-user limit)
 
 
 def cfg():
@@ -33,7 +38,8 @@ def cfg():
                 parts=c.get("partitions") or [], cpus=int(c.get("cpus", 8)), memory=c.get("mem", "64G"),
                 tlimit=c.get("time", "3-00:00:00"), max_auto=int(c.get("max_auto_allocs", 4)),
                 pend_min=float(c.get("pending_timeout_min", 5)), idle_min=float(c.get("idle_release_min", 30)),
-                skip=c.get("skip_types", ["mig"]))
+                skip=c.get("skip_types", ["mig"]), backlog_min=float(c.get("backlog_min", 10)),
+                overflow_min=float(c.get("overflow_min", 30)), overflow_jobs=int(c.get("overflow_jobs", 20)))
 
 
 def free_gpus(partitions):
@@ -58,22 +64,68 @@ def free_gpus(partitions):
     return out
 
 
+def ready_since(j, ended):
+    """When the job became runnable: created, its last dependency's end, its after_file settling (mtime + 60 s)."""
+    t = j["created"] or 0
+    deps = json.loads(j["deps"] or "[]")
+    if deps:
+        t = max([t] + [ended.get(d) or 0 for d in deps])
+    if j["wait_file"]:
+        try:
+            t = max(t, os.stat(j["wait_file"]).st_mtime + 60)
+        except OSError:
+            pass
+    return t
+
+
 def ready_unplaced(con):
-    """Ready (deps done) queued GPU jobs still waiting after the scheduler ran -> their max gpu_mem, count."""
-    st = {r["id"]: r["status"] for r in con.execute("SELECT id, status FROM jobs")}
-    need = [j for j in con.execute("SELECT * FROM jobs WHERE status='queued' AND kind='gpu'")
-            if all(st.get(d) == "done" for d in json.loads(j["deps"] or "[]"))
-            and (not j["wait_file"] or file_ready(j["wait_file"]))]     # a job waiting on a file is not demand
+    """Ready (deps done, after_file settled) queued GPU jobs still waiting after the scheduler ran.
+    -> (max gpu_mem, count, jobs), each job as a dict with an extra key "waited" (seconds since it became ready)."""
+    rows = con.execute("SELECT id, status, ended FROM jobs").fetchall()
+    st = {r["id"]: r["status"] for r in rows}
+    ended = {r["id"]: r["ended"] for r in rows}
+    now = time.time()
+    need = []
+    for j in con.execute("SELECT * FROM jobs WHERE status='queued' AND kind='gpu'"):
+        if all(st.get(d) == "done" for d in json.loads(j["deps"] or "[]")) and \
+                (not j["wait_file"] or file_ready(j["wait_file"])):     # a job waiting on a file is not demand
+            d = dict(j)
+            d["waited"] = now - ready_since(j, ended)
+            need.append(d)
     return (max((j["gpu_mem"] for j in need), default=0), len(need), need)
 
 
-def maybe_acquire(con, last_loss):
+def overflow_active(con):
+    """Last resort: let ONE guest job run beside an exclusive job. Only when the backlog of ready non-exclusive jobs
+    is large (>= overflow_jobs waiting > overflow_min) AND more capacity cannot be had (acquisition disabled, at its
+    cap, or the last armed attempt found nothing requestable within the last 15 min)."""
+    c = cfg()
+    _, _, waiting = ready_unplaced(con)
+    old = [j for j in waiting if not j["exclusive"] and j["waited"] > c["overflow_min"] * 60]
+    if len(old) < c["overflow_jobs"]:
+        return False
+    autos = con.execute("SELECT COUNT(*) FROM allocs WHERE auto=1").fetchone()[0]
+    stuck = not c["enabled"] or autos >= c["max_auto"] or time.time() - ACQ["none_found"] < 15 * 60
+    return stuck
+
+
+def maybe_acquire(con, last_loss, force_type=None):
     c = cfg()
     if not c["enabled"] or not c["parts"]:
         return
     autos = con.execute("SELECT * FROM allocs WHERE auto=1").fetchall()
     pending = [a for a in autos if a["state"] in ("PENDING", None, "")]
     for a in pending:                                   # give up on requests that do not start
+        rc, why, _ = sh(f"squeue -h -j {a['jobid']} -o %r")
+        why = why.strip()
+        if re.search(r"QOSMax|QOSGrp|AssocMax|AssocGrp|MaxGRESPerUser|MaxTRESPerUser|MaxCpuPerUser", why):
+            sh(f"scancel {a['jobid']}")               # a per-user/account LIMIT: waiting will not help
+            PART_BLOCK[a["partition"] or "?"] = time.time() + 3600
+            con.execute("DELETE FROM allocs WHERE name=?", (a["name"],))
+            event(con, "acquire", f"{a['gpu_type']} request cancelled: {why} (a per-user limit on that partition); "
+                  f"not requesting there for 60 min", slack=True)
+            pending = []
+            continue
         if time.time() - (a["created"] or 0) > c["pend_min"] * 60:
             sh(f"scancel {a['jobid']}")
             COOLDOWN[a["gpu_type"]] = time.time() + 30 * 60
@@ -83,21 +135,26 @@ def maybe_acquire(con, last_loss):
             pending = []
     if pending or len(autos) >= c["max_auto"]:
         return
-    armed = c["trigger"] == "always" or (last_loss and time.time() - last_loss < c["window_h"] * 3600)
     mem_need, n, waiting = ready_unplaced(con)
-    if not armed or n == 0:
+    lost = last_loss and time.time() - last_loss < c["window_h"] * 3600
+    backlog = any(j["waited"] > c["backlog_min"] * 60 for j in waiting)
+    armed = force_type or c["trigger"] == "always" or lost or (c["trigger"] == "backlog" and backlog)
+    if not armed or (n == 0 and not force_type):
         return
     free = free_gpus(c["parts"])
     order = sorted({t for (_, t) in free}, key=lambda t: rank(t, c["prio"]))
+    if force_type:                                   # explicit request (fwd acquire --now --type T)
+        order = [t for t in order if t.lower() == force_type.lower()]
     for t in order:
         if any(s.lower() in t.lower() for s in c["skip"]) or COOLDOWN.get(t, 0) > time.time():
             continue
         # the new GPU must serve at least one waiting job: its gpu_type constraint and its memory
-        if not any((not j["gpu_type"] or j["gpu_type"].lower() in t.lower()) and mem_gib(t, c["mem"]) >= j["gpu_mem"]
-                   for j in waiting):
+        if not force_type and not any(
+                (not j["gpu_type"] or j["gpu_type"].lower() in t.lower()) and mem_gib(t, c["mem"]) >= j["gpu_mem"]
+                for j in waiting):
             continue
         for p in c["parts"]:                             # partitions in the configured order (e.g. priority first)
-            if free.get((p["name"], t), 0) <= 0:
+            if free.get((p["name"], t), 0) <= 0 or PART_BLOCK.get(p["name"], 0) > time.time():
                 continue
             acct = f"-A {p['account']} " if p.get("account") else ""
             rc, out, err = sh(f"sbatch --parsable -p {p['name']} {acct}--gres=gpu:{t}:1 -c {c['cpus']} "
@@ -108,10 +165,11 @@ def maybe_acquire(con, last_loss):
                 continue
             name = f"auto-{t}-{jid}"
             con.execute("INSERT OR REPLACE INTO allocs (name, jobid, gpu_type, enabled, max_jobs_per_gpu, mode, auto, "
-                        "created) VALUES (?,?,?,1,2,'overlap',1,?)", (name, jid, t, time.time()))
+                        "created, partition) VALUES (?,?,?,1,2,'overlap',1,?,?)", (name, jid, t, time.time(), p["name"]))
             event(con, "acquire", f"requested 1x {t} on {p['name']} (job {jid}) for {n} waiting job(s), "
                   f"max {mem_need:.0f} GiB", slack=True)
             return
+    ACQ["none_found"] = time.time()                  # armed, but nothing requestable: overflow may kick in
 
 
 def maybe_release(con):

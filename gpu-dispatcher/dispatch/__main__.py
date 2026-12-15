@@ -189,6 +189,7 @@ def main():
     ins.add_argument("--dry", action="store_true", help="report only: no scancel of stray copies, no events")
     aq = sub.add_parser("acquire")
     aq.add_argument("--now", action="store_true", help="request one allocation now (ignores the trigger)")
+    aq.add_argument("--type", help="with --now: this GPU type only (e.g. a dedicated eval GPU)")
     dm = sub.add_parser("daemon")
     dm.add_argument("op", choices=["start", "stop", "status"])
     a = p.parse_args()
@@ -302,9 +303,9 @@ def main():
         mem, n, _ = ready_unplaced(con)
         print(f"waiting ready GPU jobs: {n} (max {mem:.0f} GiB)")
         if a.now:
-            if not n:
-                sys.exit("nothing waiting: not acquiring")
-            maybe_acquire(con, time.time())
+            if not n and not a.type:
+                sys.exit("nothing waiting: not acquiring (give --type to request standing capacity)")
+            maybe_acquire(con, time.time(), force_type=a.type)
     elif a.c == "daemon":
         d = daemon_alive()
         if a.op == "status":

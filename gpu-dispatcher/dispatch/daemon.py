@@ -21,7 +21,7 @@ from dispatch.core import TERMINAL, last_loss, mark_loss
 from dispatch.digest import maybe_send
 from dispatch.inspect_gpus import inspect
 INSPECT_EVERY, LAST_INSPECT = 15 * 60, [0.0]
-from dispatch.acquire import maybe_acquire, maybe_release
+from dispatch.acquire import maybe_acquire, maybe_release, overflow_active
 
 TICK, PROBE_EVERY, RAMP_MIN, MARGIN_GB, MAX_PREEMPT = 20, 60, 5, 3.0, 10
 PIDFILE, HEARTBEAT = HOME / "daemon.pid", HOME / "heartbeat"
@@ -140,6 +140,8 @@ def gpu_view(con, allocs):
             continue
         v["n"] += 1
         v["excl"] |= bool(j["exclusive"])
+        if not j["exclusive"]:
+            v["guest"] = True                     # a non-exclusive job already shares this GPU
         if j["grp"]:
             v["groups"].add(j["grp"])
         if time.time() - (j["started"] or 0) < RAMP_MIN * 60:   # still loading: its memory may not show yet
@@ -155,6 +157,7 @@ def schedule(con, allocs):
     if not queue:
         return
     view = gpu_view(con, allocs)
+    overflow = overflow_active(con)               # last resort: one guest beside an exclusive job (acquire.py)
     tokens = {}                                   # token -> in use: started holders whose release job is not over
     for r in con.execute("SELECT j.token, r.status AS rs FROM jobs j LEFT JOIN jobs r ON r.id = j.token_release "
                          f"WHERE j.token IS NOT NULL AND j.status IN {ACTIVE + ('done',)}"):
@@ -187,7 +190,9 @@ def schedule(con, allocs):
         for (an, gi), v in view.items():
             if j["gpu_type"] and j["gpu_type"].lower() not in (v["type"] + v["name"]).lower():
                 continue
-            if (j["est_min"] or 0) > (v["left"] or 0) or v["excl"] or v["n"] >= v["cap"]:
+            if (j["est_min"] or 0) > (v["left"] or 0) or v["n"] >= v["cap"]:
+                continue
+            if v["excl"] and not (overflow and not j["exclusive"] and v["n"] < 2 and not v.get("guest")):
                 continue
             if j["grp"] and j["grp"] in v["groups"]:      # anti-affinity: one job of a group per GPU
                 continue
@@ -204,6 +209,10 @@ def schedule(con, allocs):
         v = view[(an, gi)]
         if j["grp"]:
             v["groups"].add(j["grp"])
+        if v["excl"] and not j["exclusive"]:
+            v["guest"] = True
+            event(con, "overflow", f"{j['name']} placed beside an exclusive job on {an} gpu{gi} (eval backlog, "
+                  f"no capacity to acquire)", j["id"])
         v["n"] += 1
         v["used"] += j["gpu_mem"]
         v["excl"] |= bool(j["exclusive"])

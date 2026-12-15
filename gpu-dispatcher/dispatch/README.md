@@ -94,6 +94,13 @@ Only GPUs Slurm assigned to the allocation are used or inspected (GRES IDX ↔ d
    - When an allocation ends, its jobs requeue automatically onto the remaining ones.
    - Disable an allocation before giving it back: `fwd alloc disable NAME`.
 
+## Placement policy (default)
+Trainings run `exclusive`, on the fastest GPUs. Evals launch once their checkpoint exists, on an elastic eval pool:
+- free held GPUs and auto-acquired GPUs;
+- the pool grows when ready jobs wait more than `backlog_min`, and shrinks after `idle_release_min` idle.
+
+Only if the backlog is large and nothing can be acquired does one guest run beside a training (`overflow`). See SKILL.md §2. Tests: `python3 -m unittest discover -s tests -v` (simulated cluster).
+
 ## Capacity acquisition (optional; `"acquire"` in config.json)
 - **Trigger:** after a preemption or a lost allocation, while ready GPU jobs can't be placed.
 - **Request:** 1 GPU of the best free type that fits a waiting job (its `gpu_type` and `gpu_mem`).

@@ -42,7 +42,22 @@ Reference for the queue fields and the failure playbook: `dispatch/README.md`.
    - commands must resume from their own checkpoint;
    - give peak `gpu_mem`.
 
-## 2. Turning a request into jobs
+## 2. Default placement policy: trainings own their GPUs; evals get an elastic pool; co-location only as overflow
+1. **Trainings** (long jobs) run `exclusive`, on the fastest GPUs in the ranking (`dispatch/gpus.py`). Nothing slows them, except rule 4.
+2. **Evals launch as soon as their checkpoint exists** (`after_file` + `producer`). They run on the eval pool:
+   - held GPUs with no training on them;
+   - GPUs freed by finished trainings;
+   - auto-acquired GPUs. Eval-class cards (L40/A6000) are fine. A stage with a framework constraint gets `gpu_type`, e.g. TF-based metrics on a non-Blackwell type.
+3. **The pool grows and shrinks.**
+   - **Grow:** with `acquire.trigger = "backlog"` (the default), ready jobs that waited more than `backlog_min` (10 min) since becoming ready make the daemon request 1 GPU of the best free type that fits them. Lost capacity also triggers this.
+   - **Limits:** it stops at a partition's per-user limit (the request is cancelled and that partition skipped for 60 min), and at `max_auto_allocs`.
+   - **Shrink:** idle auto GPUs are released after `idle_release_min`.
+4. **Overflow (last resort):** if at least `overflow_jobs` ready evals have waited more than `overflow_min` AND no capacity can be acquired, one guest job may run beside an exclusive training (never more). An `overflow` event is posted.
+5. **Order:** priorities put the cells the user reads first (e.g. 12-step) ahead; earlier checkpoints first.
+
+Re-assess the policy after the first checkpoint wave. Look at eval latency (checkpoint written → its evals scored), training it/s vs solo, pool size and idle time, and overflow events. Report the numbers to the user.
+
+## 2b. Turning a request into jobs
 - **Size.** Ask for or measure the peak GPU memory (one short smoke run), and the runtime per GPU type. Use them for `gpu_mem` and `est_min`.
 - **Split into stages.** Keep GPU stages apart from CPU-bound stages (e.g. sample on GPU → FID statistics on CPU → short GPU metric), linked with `after`. A GPU must never wait idle on a CPU phase.
 - **Trainings** get `exclusive` and the fastest free GPU type. Evaluations pack onto shared GPUs by memory.

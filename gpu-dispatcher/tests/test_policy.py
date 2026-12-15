@@ -1,0 +1,155 @@
+"""Policy tests on a simulated cluster (no Slurm needed): python3 -m unittest discover -s tests -v
+
+Slurm commands (squeue/sinfo/sbatch/scancel) and job launches are mocked; the queue lives in a temp FWD_HOME.
+"""
+import importlib
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+class Cluster:
+    """Fake Slurm: free GPUs per (partition, type), submitted jobs, pending reasons."""
+
+    def __init__(self):
+        self.free = {("fast", "H200"): 0, ("public", "PRO6000"): 3, ("public", "L40"): 5}
+        self.submitted, self.cancelled, self.reason, self.next_id = [], [], {}, 1000
+
+    def sh(self, cmd, timeout=60):
+        if cmd.startswith("sinfo"):
+            lines = [f"{p} gpu:{t}:8 gpu:{t}:{8 - n}(IDX:0) mixed" for (p, t), n in self.free.items()]
+            return 0, "\n".join(lines), ""
+        if cmd.startswith("sbatch"):
+            self.next_id += 1
+            self.submitted.append(cmd)
+            return 0, f"{self.next_id}\n", ""
+        if cmd.startswith("squeue -h -j") and "%r" in cmd:
+            jid = cmd.split()[3]
+            return 0, self.reason.get(jid, "Resources") + "\n", ""
+        if cmd.startswith("scancel"):
+            self.cancelled.append(cmd.split()[1])
+            return 0, "", ""
+        return 0, "", ""
+
+
+class PolicyTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["FWD_HOME"] = self.tmp.name
+        import dispatch.core
+        import dispatch.acquire
+        import dispatch.daemon
+        self.core = importlib.reload(dispatch.core)
+        self.acq = importlib.reload(dispatch.acquire)
+        self.dae = importlib.reload(dispatch.daemon)
+        self.cl = Cluster()
+        self.core.sh = self.acq.sh = self.cl.sh
+        self.launched = []
+
+        def fake_launch(con, j, a, gpu):
+            self.launched.append((j["name"], a["name"], gpu))
+            con.execute("UPDATE jobs SET status='running', alloc=?, gpu=?, started=?, launch_tag=? WHERE id=?",
+                        (a["name"], gpu, time.time(), str(time.time()), j["id"]))
+            return None
+        self.dae.launch = fake_launch
+        Path(self.tmp.name, "config.json").write_text(json.dumps({"acquire": {
+            "enabled": True, "trigger": "backlog", "partitions": [{"name": "fast"}, {"name": "public"}],
+            "max_auto_allocs": 3, "backlog_min": 10, "overflow_min": 30, "overflow_jobs": 5}}))
+        self.con = self.core.db()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # helpers
+    def alloc(self, name, gpus=1, total=96.0, auto=0):
+        probe = [dict(index=i, name="GPU", used=0.0, total=total, util=0.0) for i in range(gpus)]
+        self.con.execute("INSERT INTO allocs (name, jobid, gpu_type, enabled, max_jobs_per_gpu, mode, probe, state, "
+                         "time_left_min, auto) VALUES (?,?,?,1,2,'overlap',?,'RUNNING',1e9,?)",
+                         (name, "9" + name[-1], "PRO6000", json.dumps(probe), auto))
+
+    def job(self, name, age_min=0, exclusive=0, gpu_mem=20, status="queued", wait_file=None):
+        cur = self.con.execute("INSERT INTO jobs (name, cwd, cmd, kind, gpu_mem, exclusive, status, created, deps, "
+                               "wait_file) VALUES (?, '/tmp', 'true', 'gpu', ?, ?, ?, ?, '[]', ?)",
+                               (name, gpu_mem, exclusive, status, time.time() - age_min * 60, wait_file))
+        return cur.lastrowid
+
+    def allocs(self):
+        return {a["name"]: dict(a) for a in self.con.execute("SELECT * FROM allocs")}
+
+    # tests
+    def test_backlog_triggers_acquisition_of_best_free_type(self):
+        self.job("eval1", age_min=15)
+        self.acq.maybe_acquire(self.con, last_loss=0)
+        self.assertEqual(len(self.cl.submitted), 1)
+        self.assertIn("gpu:PRO6000:1", self.cl.submitted[0])           # H200 has 0 free -> next best: PRO6000
+        self.assertIn("-p public", self.cl.submitted[0])
+
+    def test_no_backlog_no_acquisition(self):
+        self.job("eval1", age_min=2)
+        self.acq.maybe_acquire(self.con, last_loss=0)
+        self.assertEqual(self.cl.submitted, [])
+
+    def test_job_waiting_on_missing_file_is_not_demand(self):
+        self.job("eval1", age_min=60, wait_file=os.path.join(self.tmp.name, "ckpt_not_yet.pt"))
+        self.acq.maybe_acquire(self.con, last_loss=0)
+        self.assertEqual(self.cl.submitted, [])
+
+    def test_user_limit_cancels_and_skips_partition(self):
+        self.job("eval1", age_min=15)
+        self.acq.maybe_acquire(self.con, last_loss=0)
+        jid = self.cl.submitted[0].split()[0] and str(self.cl.next_id)
+        self.cl.reason[jid] = "QOSMaxGRESPerUser"
+        self.acq.maybe_acquire(self.con, last_loss=0)                    # sees the limit: cancel + block public
+        self.assertIn(jid, self.cl.cancelled)
+        self.assertNotIn(f"auto-PRO6000-{jid}", self.allocs())
+        n = len(self.cl.submitted)
+        self.acq.maybe_acquire(self.con, last_loss=0)                    # public blocked, fast has nothing free
+        self.assertEqual(len(self.cl.submitted), n)
+
+    def test_overflow_places_exactly_one_guest_beside_training(self):
+        self.alloc("pro_a", gpus=1)
+        t = self.job("train", exclusive=1, gpu_mem=40, status="running")
+        self.con.execute("UPDATE jobs SET alloc='pro_a', gpu=0, started=? WHERE id=?", (time.time() - 3600, t))
+        for i in range(6):
+            self.job(f"eval{i}", age_min=45)
+        self.acq.ACQ["none_found"] = time.time()                          # nothing could be acquired
+        allocs = self.allocs()
+        self.dae.schedule(self.con, allocs)
+        self.assertEqual([l[0] for l in self.launched], ["eval0"])       # one guest only
+        self.dae.schedule(self.con, allocs)
+        self.assertEqual(len(self.launched), 1)
+
+    def test_no_overflow_while_capacity_can_be_acquired(self):
+        self.alloc("pro_a", gpus=1)
+        t = self.job("train", exclusive=1, gpu_mem=40, status="running")
+        self.con.execute("UPDATE jobs SET alloc='pro_a', gpu=0, started=? WHERE id=?", (time.time() - 3600, t))
+        for i in range(6):
+            self.job(f"eval{i}", age_min=45)
+        self.dae.schedule(self.con, self.allocs())
+        self.assertEqual(self.launched, [])                               # trainings stay alone
+
+    def test_evals_go_to_free_pool_gpu_not_training_gpu(self):
+        self.alloc("pro_a", gpus=1)
+        self.alloc("evalbox", gpus=1, auto=1)
+        t = self.job("train", exclusive=1, gpu_mem=40, status="running")
+        self.con.execute("UPDATE jobs SET alloc='pro_a', gpu=0, started=? WHERE id=?", (time.time() - 3600, t))
+        self.job("eval0", age_min=1)
+        self.dae.schedule(self.con, self.allocs())
+        self.assertEqual(self.launched, [("eval0", "evalbox", 0)])
+
+    def test_launch_tags_are_unique_per_launch(self):
+        j = dict(id=7, attempts=0, preemptions=0, launch_tag=None)
+        a = self.core.attempt_files(j, "111")[0]
+        b = self.core.attempt_files(j, "222")[0]
+        self.assertNotEqual(a, b)
+
+
+if __name__ == "__main__":
+    unittest.main()

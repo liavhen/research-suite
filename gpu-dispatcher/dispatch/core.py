@@ -83,7 +83,8 @@ def db():
             con.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
     acols = {r[1] for r in con.execute("PRAGMA table_info(allocs)")}
     for col, typ in (("mode", "TEXT DEFAULT 'overlap'"), ("step_args", "TEXT"), ("step_gpu", "INTEGER"),
-                     ("step_mem", "REAL"), ("auto", "INTEGER DEFAULT 0"), ("created", "REAL"), ("idle_since", "REAL")):
+                     ("step_mem", "REAL"), ("auto", "INTEGER DEFAULT 0"), ("created", "REAL"), ("idle_since", "REAL"),
+                     ("partition", "TEXT")):
         if col not in acols:
             con.execute(f"ALTER TABLE allocs ADD COLUMN {col} {typ}")
     return con
