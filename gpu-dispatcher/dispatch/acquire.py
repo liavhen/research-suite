@@ -6,7 +6,8 @@ Everything cluster-specific comes from $FWD_HOME/config.json (nothing here is cl
     "enabled": true,
     "trigger": "backlog",               # "backlog" (default): ready jobs waited > backlog_min, or capacity was lost;
                                         # "preemption": only after capacity was lost; "always": whenever jobs wait
-    "backlog_min": 10, "overflow_min": 30, "overflow_jobs": 20,   # see overflow_active()
+    "backlog_min": 10,
+    "overflow": false, "overflow_min": 30, "overflow_jobs": 20,   # opt-in; see overflow_active()
     "window_h": 12,                     # how long after a loss the trigger stays armed
     "gpu_priority": [],                 # optional override, first = most wanted; default: dispatch/gpus.py RANK
     "gpu_mem_gib": {"A100": 80},        # optional per-type memory override (default: dispatch/gpus.py)
@@ -64,7 +65,8 @@ def cfg():
                 tlimit=c.get("time", "3-00:00:00"), max_auto=int(c.get("max_auto_allocs", 4)),
                 pend_min=float(c.get("pending_timeout_min", 5)), idle_min=float(c.get("idle_release_min", 30)),
                 skip=c.get("skip_types", ["mig"]), backlog_min=float(c.get("backlog_min", 10)),
-                overflow_min=float(c.get("overflow_min", 30)), overflow_jobs=int(c.get("overflow_jobs", 20)))
+                overflow=bool(c.get("overflow", False)), overflow_min=float(c.get("overflow_min", 30)),
+                overflow_jobs=int(c.get("overflow_jobs", 20)))
 
 
 def free_gpus(partitions):
@@ -125,6 +127,8 @@ def overflow_active(con):
     is large (>= overflow_jobs waiting > overflow_min) AND more capacity cannot be had (acquisition disabled, at its
     cap, or the last armed attempt found nothing requestable within the last 15 min)."""
     c = cfg()
+    if not c["overflow"]:
+        return False                  # default OFF: measured 30-55% training slowdown when a quota keeps it on
     _, _, waiting = ready_unplaced(con)
     old = [j for j in waiting if not j["exclusive"] and j["waited"] > c["overflow_min"] * 60]
     if len(old) < c["overflow_jobs"]:

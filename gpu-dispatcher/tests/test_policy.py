@@ -61,7 +61,8 @@ class PolicyTest(unittest.TestCase):
         self.dae.launch = fake_launch
         Path(self.tmp.name, "config.json").write_text(json.dumps({"acquire": {
             "enabled": True, "trigger": "backlog", "partitions": [{"name": "fast"}, {"name": "public"}],
-            "max_auto_allocs": 3, "backlog_min": 10, "overflow_min": 30, "overflow_jobs": 5}}))
+            "max_auto_allocs": 3, "backlog_min": 10, "overflow": True, "overflow_min": 30,
+            "overflow_jobs": 5}}))
         self.con = self.core.db()
 
     def tearDown(self):

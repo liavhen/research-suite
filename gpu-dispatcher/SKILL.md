@@ -52,8 +52,14 @@ Reference for the queue fields and the failure playbook: `dispatch/README.md`.
    - **Grow:** with `acquire.trigger = "backlog"` (the default), ready jobs that waited more than `backlog_min` (10 min) since becoming ready make the daemon request 1 GPU of the best free type that fits them. Lost capacity also triggers this.
    - **Limits:** it stops at a partition's per-user limit (the request is cancelled and that partition skipped for 60 min), and at `max_auto_allocs`.
    - **Shrink:** idle auto GPUs are released after `idle_release_min`.
-4. **Overflow (last resort):** if at least `overflow_jobs` ready evals have waited more than `overflow_min` AND no capacity can be acquired, one guest job may run beside an exclusive training (never more). An `overflow` event is posted.
+4. **Overflow (opt-in, `"overflow": true`; OFF by default):** measured on a real wave, a per-user quota kept overflow on permanently, and trainings ran 30–55% slower. Enable it only when eval latency matters more than training speed.
+   Mechanics when on: if at least `overflow_jobs` ready evals have waited more than `overflow_min` AND no capacity can be acquired, one guest job may run beside an exclusive training (never more). An `overflow` event is posted.
 5. **Order:** priorities put the cells the user reads first (e.g. 12-step) ahead; earlier checkpoints first.
+
+**Before submitting a grid, size eval demand against the pool, and warn the requester up front.**
+- Demand: eval GPU-minutes per checkpoint wave = chains × (sample + metric minutes).
+- Supply: pool GPUs × slots, and how often checkpoints arrive.
+- If the pool covers well under 100%, say when evals will catch up (usually after the trainings end), and offer to trim the eval package (fewer samples for secondary cells) before launch.
 
 Re-assess the policy after the first checkpoint wave. Look at eval latency (checkpoint written → its evals scored), training it/s vs solo, pool size and idle time, and overflow events. Report the numbers to the user.
 
