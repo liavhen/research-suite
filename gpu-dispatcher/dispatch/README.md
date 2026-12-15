@@ -1,0 +1,81 @@
+# fwdispatch: one queue for every GPU/CPU job
+
+One Claude session (the **dispatcher session**, set up with the `gpu-dispatcher` skill) owns the queue and the GPUs. Other sessions ask it for runs, or submit
+directly with `fwd submit`, and never launch `srun`/`sbatch` work on the shared allocations themselves.
+
+```
+requesting sessions ──SendMessage / fwd submit──▶ queue.db ◀── daemon (every 20 s: probe, reconcile, retry, place)
+                                                     │                     │ srun --overlap steps in held allocations
+                    dispatcher session    ◀── events.log (Monitor) ──────┘ + Slack on failures / blocks / alloc loss
+```
+
+- **Code:** `dispatch/` (Python 3.8+, stdlib only).
+- **Launcher:** `~/.local/bin/fwd`, a symlink to `dispatch/fwd`. It works from any directory, and `--cwd` defaults to the caller's directory.
+- **State:** `$FWD_HOME` (default `~/.fwdispatch`): `queue.db`, `logs/<id>.log`, `events.log`, `daemon.log`, and `config.json` (`{"slack_webhook": ...}`). It lives outside every worktree.
+
+## For requesting sessions
+Send the dispatcher session a message, or run `fwd submit` yourself. Give, per job:
+
+| field | meaning | default |
+|---|---|---|
+| `name`, `cmd`, `cwd` | what to run, and where. The command must **resume from its own checkpoint** when re-run, because preempted jobs are re-run | cwd = caller's directory |
+| `gpu_mem` | GiB needed on **one** GPU (peak). Measure it; the scheduler places by free memory | 20 |
+| `exclusive` | alone on its GPU (trainings, timing runs) | false |
+| `gpu_type` | `H200` / `PRO6000` if it matters | any |
+| `cpu` | CPU-only job (e.g. the ADM evaluator) | false |
+| `est_min` | expected runtime; the job is not placed on an allocation with less time left | none |
+| `after` | job ids, or `@name` of an earlier job in the same spec file | [] |
+| `batch_ladder` | e.g. `[64, 32, 16]`, substituted for `{batch}` in `cmd`; each OOM steps down one rung | none |
+| `priority`, `max_attempts`, `stall_min`, `notify_done`, `tag`, `requester`, `env` | | 0, 3, 30, false |
+
+**Splitting into stages.** Split work into GPU stages and CPU stages linked by `after`, so a GPU never waits on a
+CPU phase. Example: sample (GPU) → ADM FID (CPU) → DINOv2 (short GPU).
+
+```bash
+fwd submit --name c3_dit4_feat_lora --cmd 'torchrun --nproc_per_node=1 -m scripts.train_cond ...' \
+           --gpu-mem 45 --exclusive --est-min 300 --tag cond3 --requester coding --notify-done
+fwd submit --spec jobs.json          # many jobs + dependencies at once
+fwd status [--tag cond3]  |  fwd show ID  |  fwd log ID  |  fwd cancel ID  |  fwd events
+```
+
+## Failure playbook (automatic)
+| class | detected by (last attempt's log tail / exit) | action |
+|---|---|---|
+| preempted | step cancelled, "DUE TO PREEMPTION/TIME LIMIT", the allocation is gone, or the step vanished with no exit code | requeue, not charged as an attempt (gives up after 10 preemptions) |
+| oom | CUDA out of memory | next `batch_ladder` rung; without a ladder, `gpu_mem` ×1.5 (so it lands on a GPU with more free memory); requeue |
+| transient | Stale file handle, No CUDA GPUs, NCCL, I/O, EOFError, … | requeue (charged) |
+| killed | `Killed` / host OOM-kill | requeue (charged) |
+| code | a Python exception not listed above | **failed, no retry**: the supervisor reads the log and tells the requester |
+| unknown | anything else | requeue (charged) |
+
+- A job fails for good after `max_attempts` charged attempts.
+- Jobs that depend on a failed or cancelled job become `blocked`; `fwd release ID` re-queues them.
+- A running job whose log is silent for `stall_min` raises a `stall` event; nothing is killed automatically.
+- Slack gets: final failures, blocked jobs, stalls, lost allocations, daemon errors, and `notify_done` completions.
+
+## For the supervising session
+1. Keep the daemon up: `fwd daemon status`; if it's dead, `fwd daemon start`.
+2. Watch the events: `Monitor` on `tail -F ~/.fwdispatch/events.log | grep --line-buffered -E '"kind": "(failed|blocked|stall|alloc|daemon-error|retry|preempted)"'`, re-armed on expiry.
+3. On `failed` (class `code`): read `fwd log ID`, diagnose, and message the requester. Never edit their code.
+4. On `stall`: check `fwd gpus` and the log. Kill only with `fwd cancel ID`, and tell the requester.
+5. On a request: turn it into jobs (measure `gpu_mem` once if unknown), set dependencies and priorities, and reply with the job ids and an ETA.
+6. Optimality:
+   - Trainings get `exclusive` and the fastest free GPU (measure it/s per GPU type once; e.g. H200 ≈ 1.55× an RTX PRO 6000 for a DiT-XL fine-tune).
+   - Evals pack onto shared GPUs by memory.
+   - CPU-bound stages run as `cpu` jobs.
+   - Nothing should sit queued while a GPU has room; if one does, check its `gpu_type` and `est_min` constraints.
+7. Allocations:
+   - Register each held allocation with `fwd alloc add NAME JOBID --gpu-type T`.
+   - When an allocation ends, its jobs requeue automatically onto the remaining ones.
+   - Disable an allocation before giving it back: `fwd alloc disable NAME`.
+
+## Security
+- **Private state:** `FWD_HOME` is private (0700). Every queued command runs as you, so no other account may write to the queue.
+- **No secrets in jobs:** never put credentials in `cmd` or `env`. They are stored in `queue.db`; env values are kept out of the logs.
+- **The one credential:** the Slack webhook. It lives only in `config.json`, which is kept at mode 600.
+- **No environment-specific values in the code:** hostnames, job ids, usernames and paths exist only in the local queue state.
+
+## Safety
+- The daemon only ever kills **its own** `srun` processes, by their process group.
+- It never touches other users' jobs or Slurm jobs it didn't start.
+- It never deletes files.

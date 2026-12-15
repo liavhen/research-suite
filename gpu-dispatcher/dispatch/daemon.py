@@ -1,0 +1,217 @@
+"""fwdispatch daemon: every TICK s reconcile running jobs, handle failures, place queued jobs on free GPUs.
+
+Failure playbook (per finished attempt with a non-zero exit, classified from the attempt's log tail):
+  preempted  allocation step cancelled / allocation gone   -> requeue, no attempt charged (cap: 10 preemptions)
+  oom        CUDA OOM                                      -> next {batch} of batch_ladder, else gpu_mem x1.5; requeue
+  transient  NFS / CUDA-init / NCCL / IO hiccup            -> requeue (charged)
+  killed     host OOM-kill / SIGKILL                       -> requeue (charged), cpus x2 hint in note
+  code       a Python exception                            -> failed, no retry (a human/agent must look)
+  unknown                                                   -> requeue (charged)
+A job fails for good when attempts reach max_attempts. Every failure posts an event (+ Slack for terminal ones).
+"""
+import json
+import os
+import socket
+import sys
+import time
+
+from dispatch.core import (ACTIVE, HOME, LOGS, alive, attempt_files, classify, db, event, kill_job, launch,
+                           probe_alloc, read_exit, file_ready)
+from dispatch.core import TERMINAL
+
+TICK, PROBE_EVERY, RAMP_MIN, MARGIN_GB, MAX_PREEMPT = 20, 60, 5, 3.0, 10
+PIDFILE, HEARTBEAT = HOME / "daemon.pid", HOME / "heartbeat"
+PROCS = {}   # job id -> Popen (to reap our children)
+
+
+def finish(con, j, rc):
+    if rc == 0:
+        con.execute("UPDATE jobs SET status='done', exit_code=0, ended=?, failure=NULL WHERE id=?", (time.time(), j["id"]))
+        event(con, "done", f"{j['name']} ({(time.time() - (j['started'] or time.time())) / 60:.0f} min)", j["id"],
+              slack=bool(j["notify_done"]))
+        return
+    cls, why = classify(j)
+    if rc is None and cls in ("unknown", "code"):
+        cls, why = "preempted", "step vanished without an exit code"
+    upd = dict(exit_code=rc, failure=f"{cls}: {why}", ended=time.time(), pid=None)
+    attempts, preempt, status = j["attempts"], j["preemptions"], "queued"
+    if cls == "preempted":
+        preempt += 1
+        if preempt > MAX_PREEMPT:
+            status = "failed"
+    elif cls == "code":
+        attempts += 1
+        status = "failed"
+    else:
+        attempts += 1
+        if cls == "oom":
+            ladder = json.loads(j["batch_ladder"]) if j["batch_ladder"] else []
+            if ladder and j["batch_idx"] < len(ladder) - 1:
+                upd["batch_idx"] = j["batch_idx"] + 1
+                upd["note"] = f"OOM -> batch {ladder[j['batch_idx'] + 1]}"
+            else:
+                upd["gpu_mem"] = min(j["gpu_mem"] * 1.5, 135)
+                upd["note"] = f"OOM -> gpu_mem {upd['gpu_mem']:.0f} GiB"
+        if attempts >= j["max_attempts"]:
+            status = "failed"
+    upd.update(status=status, attempts=attempts, preemptions=preempt)
+    con.execute(f"UPDATE jobs SET {', '.join(k + '=?' for k in upd)} WHERE id=?", (*upd.values(), j["id"]))
+    terminal = status == "failed"
+    event(con, "failed" if terminal else ("preempted" if cls == "preempted" else "retry"),
+          f"{j['name']}: {cls}: {why}" + ("" if terminal else f" -> requeued ({upd.get('note', '')})"), j["id"],
+          slack=terminal)
+
+
+LOST = {}   # job id -> time its srun was first seen gone without an exit code (after a daemon restart)
+
+
+def reconcile(con, allocs):
+    """A step is finished when OUR srun returned (its return code = the step's exit code, or <0 if srun was killed),
+    or -- after a daemon restart, when we no longer hold the Popen -- when run_job.sh's exit file appears, or the srun
+    is gone / the allocation is gone for > 60 s without one (then: preempted/lost)."""
+    for j in con.execute(f"SELECT * FROM jobs WHERE status IN {ACTIVE}").fetchall():
+        exitf = attempt_files(j)[0]
+        p, rc, finished = PROCS.get(j["id"]), None, False
+        if p is not None:
+            r = p.poll()
+            if r is not None:
+                finished, rc = True, (r if r >= 0 else None)
+                if rc is None:
+                    rc = read_exit(exitf)
+        else:
+            rc = read_exit(exitf)
+            finished = rc is not None
+            gone = (j["host"] == socket.gethostname() and not alive(j["pid"])) or \
+                (allocs.get(j["alloc"]) or {}).get("state") == "GONE"
+            if not finished and gone:
+                t0 = LOST.setdefault(j["id"], time.time())
+                finished = time.time() - t0 > 60
+        if finished:
+            if rc is None:
+                kill_job(j)                     # srun gone: make sure the step is gone too
+            PROCS.pop(j["id"], None)
+            LOST.pop(j["id"], None)
+            finish(con, j, rc)
+            continue
+        log = LOGS / f"{j['id']}.log"
+        silent = (time.time() - log.stat().st_mtime) / 60 if log.exists() else 0
+        if silent > j["stall_min"] and (not j["stall_warned"] or time.time() - j["stall_warned"] > 3600):
+            con.execute("UPDATE jobs SET stall_warned=? WHERE id=?", (time.time(), j["id"]))
+            event(con, "stall", f"{j['name']}: log silent {silent:.0f} min", j["id"], slack=True)
+
+
+def block_orphans(con):
+    rows = con.execute("SELECT * FROM jobs WHERE status='queued'").fetchall()
+    st = {r["id"]: r["status"] for r in con.execute("SELECT id, status FROM jobs")}
+    for j in rows:
+        bad = [d for d in json.loads(j["deps"] or "[]") if st.get(d) in ("failed", "cancelled", None)]
+        if j["wait_file"] and j["producer"] and st.get(j["producer"]) in TERMINAL + (None,) \
+                and not file_ready(j["wait_file"], 0):
+            bad.append(j["producer"])           # producer ended without writing the file
+        if bad:
+            con.execute("UPDATE jobs SET status='blocked', note=? WHERE id=?", (f"dep {bad} failed", j["id"]))
+            event(con, "blocked", f"{j['name']}: dependency {bad} failed/cancelled", j["id"], slack=True)
+
+
+def gpu_view(con, allocs):
+    """{(alloc, gpu): dict(total, eff_used, n, excl, type)} from the last probe + our running jobs."""
+    view = {}
+    running = con.execute(f"SELECT * FROM jobs WHERE status IN {ACTIVE} AND kind='gpu'").fetchall()
+    for a in allocs.values():
+        if not a["enabled"] or a["state"] != "RUNNING":
+            continue
+        for g in json.loads(a["probe"] or "[]"):
+            view[(a["name"], g["index"])] = dict(total=g["total"], used=g["used"], n=0, excl=False,
+                                                 type=a["gpu_type"] or g["name"], name=g["name"],
+                                                 cap=a["max_jobs_per_gpu"], left=a["time_left_min"])
+    for j in running:
+        v = view.get((j["alloc"], j["gpu"]))
+        if v is None:
+            continue
+        v["n"] += 1
+        v["excl"] |= bool(j["exclusive"])
+        if time.time() - (j["started"] or 0) < RAMP_MIN * 60:   # still loading: its memory may not show yet
+            v["used"] += j["gpu_mem"]
+    return view
+
+
+def schedule(con, allocs):
+    st = {r["id"]: r["status"] for r in con.execute("SELECT id, status FROM jobs")}
+    queue = [j for j in con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, id")
+             if all(st.get(d) == "done" for d in json.loads(j["deps"] or "[]"))
+             and (not j["wait_file"] or file_ready(j["wait_file"]))]
+    if not queue:
+        return
+    view = gpu_view(con, allocs)
+    cpu_busy = {a: 0 for a in allocs}
+    for r in con.execute(f"SELECT alloc, cpus FROM jobs WHERE status IN {ACTIVE} AND kind='cpu'"):
+        cpu_busy[r["alloc"]] = cpu_busy.get(r["alloc"], 0) + 1
+    for j in queue:
+        if j["kind"] == "cpu":
+            ok = [a for a in allocs.values() if a["enabled"] and a["state"] == "RUNNING"
+                  and cpu_busy.get(a["name"], 0) < 6 and (j["est_min"] or 0) <= (a["time_left_min"] or 0)]
+            if ok:
+                a = min(ok, key=lambda a: cpu_busy.get(a["name"], 0))
+                PROCS[j["id"]] = launch(con, j, a, None)
+                cpu_busy[a["name"]] = cpu_busy.get(a["name"], 0) + 1
+            continue
+        fits = []
+        for (an, gi), v in view.items():
+            if j["gpu_type"] and j["gpu_type"].lower() not in (v["type"] + v["name"]).lower():
+                continue
+            if (j["est_min"] or 0) > (v["left"] or 0) or v["excl"] or v["n"] >= v["cap"]:
+                continue
+            free = v["total"] - v["used"] - MARGIN_GB
+            if j["exclusive"] and (v["n"] > 0 or v["used"] > 3):
+                continue
+            if free >= j["gpu_mem"]:
+                fits.append((free, an, gi))
+        if not fits:
+            continue
+        free, an, gi = max(fits)
+        PROCS[j["id"]] = launch(con, j, allocs[an], gi)
+        v = view[(an, gi)]
+        v["n"] += 1
+        v["used"] += j["gpu_mem"]
+        v["excl"] |= bool(j["exclusive"])
+
+
+def main():
+    HOME.mkdir(parents=True, exist_ok=True)
+    if PIDFILE.exists():
+        pid, host = PIDFILE.read_text().split()[:2]
+        if host == socket.gethostname() and alive(int(pid)) and int(pid) != os.getpid():
+            sys.exit(f"daemon already running: pid {pid} on {host}")
+    PIDFILE.write_text(f"{os.getpid()} {socket.gethostname()}\n")
+    con = db()
+    event(con, "daemon", f"started pid {os.getpid()} on {socket.gethostname()}")
+    last_probe = 0.0
+    while True:
+        try:
+            allocs = {a["name"]: dict(a) for a in con.execute("SELECT * FROM allocs")}
+            if time.time() - last_probe > PROBE_EVERY:
+                for a in allocs.values():
+                    if a["enabled"]:
+                        was = a["state"]
+                        probe_alloc(con, a)
+                        now = con.execute("SELECT state FROM allocs WHERE name=?", (a["name"],)).fetchone()[0]
+                        if was and was != now and now != "RUNNING":
+                            event(con, "alloc", f"{a['name']} ({a['jobid']}): {was} -> {now}", slack=True)
+                last_probe = time.time()
+                allocs = {a["name"]: dict(a) for a in con.execute("SELECT * FROM allocs")}
+            reconcile(con, allocs)
+            block_orphans(con)
+            schedule(con, allocs)
+            HEARTBEAT.write_text(f"{time.time()}\n")
+        except Exception as e:   # noqa: BLE001  keep the daemon alive, but say so
+            event(con, "daemon-error", repr(e)[:300], slack=True)
+        if (HOME / "daemon.stop").exists():
+            (HOME / "daemon.stop").unlink()
+            event(con, "daemon", "stopped on request (running jobs keep running)")
+            PIDFILE.unlink(missing_ok=True)
+            return
+        time.sleep(TICK)
+
+
+if __name__ == "__main__":
+    main()

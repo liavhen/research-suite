@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# fwdispatch launcher: usable from any directory / worktree (submit's --cwd defaults to the caller's cwd).
+# Imports THIS copy's package even if the caller's cwd has its own `dispatch/` (ROOT goes first on sys.path).
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+exec python3 -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from dispatch.__main__ import main; main()' "$ROOT" "$@"
