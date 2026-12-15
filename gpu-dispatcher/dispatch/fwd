@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# fwdispatch launcher: usable from any directory / worktree (submit's --cwd defaults to the caller's cwd).
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m dispatch "$@"

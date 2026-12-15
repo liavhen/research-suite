@@ -1,0 +1,269 @@
+"""fwdispatch core: SQLite job queue, Slurm allocation probing, launching, failure classification.
+
+State lives OUTSIDE any git worktree: $FWD_HOME (default ~/.fwdispatch): queue.db, logs/<id>.log, logs/<id>.exit,
+events.log (one JSON line per event, tailed by the supervising Claude session), config.json (slack_webhook, ...).
+
+Pool = Slurm allocations the user already holds (registered with `alloc add`). Jobs run as `srun --overlap` steps
+inside them, on one GPU each (CUDA_VISIBLE_DEVICES = index inside the step), or as CPU-only steps.
+Stdlib only: run with any python3.
+"""
+import json
+import os
+import re
+import shlex
+import socket
+import sqlite3
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+HOME = Path(os.environ.get("FWD_HOME", Path.home() / ".fwdispatch"))
+LOGS = HOME / "logs"
+DB = HOME / "queue.db"
+EVENTS = HOME / "events.log"
+CONFIG = HOME / "config.json"
+RUNNER = Path(__file__).resolve().parent / "run_job.sh"
+
+ACTIVE = ("starting", "running")
+TERMINAL = ("done", "failed", "cancelled")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT, requester TEXT, tag TEXT,
+  cwd TEXT NOT NULL, cmd TEXT NOT NULL, env TEXT DEFAULT '{}',
+  kind TEXT NOT NULL DEFAULT 'gpu',          -- gpu | cpu
+  gpu_mem REAL DEFAULT 20,                   -- GiB needed on one GPU
+  exclusive INTEGER DEFAULT 0,               -- 1: alone on its GPU (training, timing)
+  gpu_type TEXT,                             -- e.g. H200, PRO6000 (NULL: any)
+  cpus INTEGER DEFAULT 4,
+  est_min REAL,                              -- expected runtime: not placed on an allocation with less time left
+  priority INTEGER DEFAULT 0,
+  deps TEXT DEFAULT '[]',                    -- job ids that must be done first
+  batch_ladder TEXT,                         -- JSON list substituted for {batch} in cmd; OOM steps down
+  batch_idx INTEGER DEFAULT 0,
+  max_attempts INTEGER DEFAULT 3,            -- failures (transient/oom) before giving up; preemptions don't count
+  attempts INTEGER DEFAULT 0, preemptions INTEGER DEFAULT 0,
+  stall_min REAL DEFAULT 30,                 -- log silent this long while running -> 'stall' event
+  notify_done INTEGER DEFAULT 0,
+  status TEXT DEFAULT 'queued',              -- queued|held|blocked|starting|running|done|failed|cancelled
+  alloc TEXT, gpu INTEGER, host TEXT, pid INTEGER,
+  failure TEXT, exit_code INTEGER, note TEXT,
+  created REAL, started REAL, ended REAL, stall_warned REAL
+);
+CREATE TABLE IF NOT EXISTS allocs (
+  name TEXT PRIMARY KEY, jobid TEXT NOT NULL, gpu_type TEXT, enabled INTEGER DEFAULT 1,
+  max_jobs_per_gpu INTEGER DEFAULT 4, probe TEXT, probed REAL, state TEXT, time_left_min REAL, node TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+  ts REAL, kind TEXT, job INTEGER, msg TEXT
+);
+"""
+
+
+# ---- storage -------------------------------------------------------------------------------------------------------
+def db():
+    HOME.mkdir(parents=True, exist_ok=True)
+    LOGS.mkdir(exist_ok=True)
+    con = sqlite3.connect(DB, timeout=30, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.executescript(SCHEMA)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
+    for col, typ in (("wait_file", "TEXT"), ("producer", "INTEGER")):   # migrations
+        if col not in cols:
+            con.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
+    return con
+
+
+def file_ready(path, settle_s=60):
+    """path exists (fresh READDIR, not a cached lookup) and has not changed for settle_s (no half-written ckpts)."""
+    p = Path(path)
+    try:
+        if p.name not in os.listdir(p.parent):
+            return False
+        return time.time() - p.stat().st_mtime > settle_s
+    except OSError:
+        return False
+
+
+def config():
+    try:
+        return json.loads(CONFIG.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def event(con, kind, msg, job=None, slack=False):
+    ts = time.time()
+    con.execute("INSERT INTO events VALUES (?,?,?,?)", (ts, kind, job, msg))
+    line = json.dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)), "kind": kind, "job": job,
+                       "msg": msg})
+    with open(EVENTS, "a") as fh:
+        fh.write(line + "\n")
+    if slack:
+        notify(f"[fwdispatch] {kind}" + (f" #{job}" if job else "") + f": {msg}")
+
+
+def notify(text):
+    url = config().get("slack_webhook")
+    if not url:
+        return
+    try:
+        req = urllib.request.Request(url, data=json.dumps({"content": text}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception:   # noqa: BLE001  (never let a notification kill the daemon)
+        pass
+
+
+# ---- slurm ---------------------------------------------------------------------------------------------------------
+def sh(cmd, timeout=60):
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+
+
+def parse_minutes(s):
+    """squeue %L: [days-]hh:mm:ss | mm:ss | UNLIMITED -> minutes (inf for UNLIMITED)."""
+    s = s.strip()
+    if not s or s in ("UNLIMITED", "NOT_SET", "INVALID"):
+        return float("inf")
+    d = 0
+    if "-" in s:
+        d, s = s.split("-", 1)
+    parts = [int(x) for x in s.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    h, m, sec = parts
+    return int(d) * 1440 + h * 60 + m + sec / 60
+
+
+def probe_alloc(con, a):
+    """Slurm state + per-GPU memory as seen INSIDE an overlap step (indices = CUDA indices in the step)."""
+    rc, out, _ = sh(f"squeue -h -j {a['jobid']} -o '%T|%L|%N'")
+    if rc != 0 or not out.strip():
+        con.execute("UPDATE allocs SET state='GONE', probed=? WHERE name=?", (time.time(), a["name"]))
+        return None
+    state, left, node = out.strip().split("|")
+    gpus = []
+    if state == "RUNNING":
+        q = ("nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu "
+             "--format=csv,noheader,nounits")
+        rc, out, err = sh(f"srun --overlap --jobid {a['jobid']} --cpu-bind=none -c1 -n1 bash -c {shlex.quote(q)}",
+                          timeout=90)
+        for line in out.strip().splitlines():
+            f = [x.strip() for x in line.split(",")]
+            if len(f) == 5 and f[0].isdigit():
+                gpus.append(dict(index=int(f[0]), name=f[1], used=float(f[2]) / 1024, total=float(f[3]) / 1024,
+                                 util=float(f[4])))
+    con.execute("UPDATE allocs SET state=?, time_left_min=?, node=?, probe=?, probed=? WHERE name=?",
+                (state, parse_minutes(left), node, json.dumps(gpus), time.time(), a["name"]))
+    return gpus
+
+
+# ---- launching -----------------------------------------------------------------------------------------------------
+def attempt_files(j):
+    """Per-attempt exit/step files: a late write from an orphaned earlier step can never be mistaken for this one."""
+    n = j["attempts"] + j["preemptions"]
+    return LOGS / f"{j['id']}.{n}.exit", LOGS / f"{j['id']}.{n}.step"
+
+
+def job_cmd(j):
+    cmd = j["cmd"]
+    if j["batch_ladder"]:
+        ladder = json.loads(j["batch_ladder"])
+        cmd = cmd.replace("{batch}", str(ladder[min(j["batch_idx"], len(ladder) - 1)]))
+    return cmd
+
+
+def launch(con, j, a, gpu):
+    """Detached `srun --overlap` step running run_job.sh (writes logs/<id>.exit on exit)."""
+    env = json.loads(j["env"] or "{}")
+    env.update(FWD_JOB_ID=str(j["id"]), FWD_ATTEMPT=str(j["attempts"] + j["preemptions"]))
+    if j["kind"] == "gpu":
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    exports = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items())
+    inner = f"cd {shlex.quote(j['cwd'])} && export {exports} && {job_cmd(j)}"
+    log = LOGS / f"{j['id']}.log"
+    exitf, _ = attempt_files(j)    # per-attempt names: never unlinked/stat'ed early (NFS caches negative lookups)
+    with open(log, "a") as fh:
+        fh.write(f"\n===== fwdispatch attempt {j['attempts'] + j['preemptions'] + 1}  {time.strftime('%F %T')}  "
+                 f"alloc {a['name']} ({a['jobid']}) gpu {gpu}\n===== {inner}\n")
+    srun = ["srun", "--overlap", "--jobid", str(a["jobid"]), "--cpu-bind=none", "-n1", "-c", str(j["cpus"]),
+            "bash", str(RUNNER), str(exitf), inner]
+    p = subprocess.Popen(srun, stdout=open(log, "a"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+    con.execute("UPDATE jobs SET status='running', alloc=?, gpu=?, host=?, pid=?, started=?, stall_warned=NULL "
+                "WHERE id=?", (a["name"], gpu if j["kind"] == "gpu" else None, socket.gethostname(), p.pid,
+                               time.time(), j["id"]))
+    event(con, "start", f"{j['name']} on {a['name']}" + (f" gpu{gpu}" if j["kind"] == "gpu" else " (cpu)"), j["id"])
+    return p
+
+
+def read_exit(exitf):
+    """Exit code from run_job.sh's file, or None. Lists the directory first: a fresh READDIR sees files written on
+    other nodes that a cached negative lookup (exists/stat) would miss."""
+    try:
+        if exitf.name not in os.listdir(exitf.parent):
+            return None
+        return int(exitf.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, TypeError):
+        return False
+    except PermissionError:
+        return True
+
+
+def kill_job(j):
+    """Stop OUR srun (its own process group), then scancel OUR step (recorded by run_job.sh) in case srun is gone
+    but the step lives on (e.g. srun SIGKILLed)."""
+    if j["pid"] and j["host"] == socket.gethostname() and alive(j["pid"]):
+        try:
+            os.killpg(j["pid"], 15)
+        except ProcessLookupError:
+            pass
+    stepf = attempt_files(j)[1]
+    if stepf.exists():
+        step = stepf.read_text().split()[0]
+        if re.fullmatch(r"\d+\.\d+", step):
+            sh(f"scancel {step}")
+
+
+# ---- failure classification ----------------------------------------------------------------------------------------
+PATTERNS = [   # (class, regex) -- first match on the log tail of the last attempt wins
+    ("oom", r"CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|cudaErrorMemoryAllocation"),
+    ("preempted", r"DUE TO PREEMPTION|DUE TO TIME LIMIT|Force Terminated|STEP \S+ ON \S+ CANCELLED|"
+                  r"Job step aborted|step creation (temporarily )?disabled|Unable to create step|"
+                  r"Job \d+ no longer exists|Invalid job id specified|NODE_FAIL"),
+    ("transient", r"No CUDA GPUs are available|Stale file handle|Input/output error|NCCL error|"
+                  r"Connection (reset|refused|timed out)|Temporary failure in name resolution|"
+                  r"CUDA error: (an illegal memory access|unspecified launch failure)|ECC error|Xid|"
+                  r"BlockingIOError|Too many open files|EOFError"),
+    ("killed", r"\bKilled\b|oom-kill|exit code 137"),
+]
+
+
+def classify(j):
+    log = LOGS / f"{j['id']}.log"
+    try:
+        txt = log.read_text(errors="replace")
+    except OSError:
+        return "unknown", ""
+    txt = txt[txt.rfind("===== fwdispatch attempt"):][-20000:]
+    for cls, pat in PATTERNS:
+        m = re.search(pat, txt)
+        if m:
+            return cls, m.group(0)
+    tb = re.findall(r"^\w*(?:Error|Exception)\b.*$", txt, re.M)
+    return ("code", tb[-1][:200]) if tb else ("unknown", txt.strip().splitlines()[-1][:200] if txt.strip() else "")

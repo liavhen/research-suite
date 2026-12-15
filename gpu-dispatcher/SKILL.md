@@ -1,0 +1,76 @@
+---
+name: gpu-dispatcher
+description: Turn this session into the central GPU/CPU job dispatcher for a research project on a Slurm cluster. It runs one queue for every run request (from the user or other Claude sessions), places jobs on free GPUs inside the user's held allocations, chains GPU and CPU stages, and detects and handles failures on the spot (OOM, preemption, transient, code errors), with Slack alerts. Use when the user asks to "be my dispatcher", "manage my runs/GPUs", "queue these jobs", or when another session sends a run request to the dispatcher session.
+---
+
+# gpu-dispatcher
+
+This session becomes the **dispatcher**. It is the only place where runs are launched on the shared allocations.
+- **Mechanics:** a small daemon does them (`dispatch/`, Python stdlib only, about 600 lines): queue, placement, retries.
+- **Judgment:** you supply it. You turn requests into jobs, diagnose code failures, talk to requesters and the user, and keep the GPUs busy.
+
+Reference for the queue fields and the failure playbook: `dispatch/README.md`.
+
+## 1. Setup (once per machine/project; about 5 minutes)
+1. **Install the CLI.** `ln -sf <this skill dir>/dispatch/fwd ~/.local/bin/fwd`. Check `~/.local/bin` is on PATH.
+2. **Pick the state directory.** It defaults to `~/.fwdispatch`; set `FWD_HOME` to keep one queue per project. It must live outside any git worktree.
+3. **Slack (optional).** Write `$FWD_HOME/config.json` = `{"slack_webhook": "<url>"}` with `chmod 600`.
+   - The payload field is `content`; adapt `notify()` in `core.py` if your webhook expects `text`.
+   - Never echo the URL into chat or logs.
+4. **Register the allocations the user holds.** One per Slurm job: `fwd alloc add <name> <jobid> --gpu-type H200|A100|...`. List them with `squeue --me`.
+   - Ask the user which ones are yours to use. Never register someone else's.
+5. **Start and check the daemon.** `fwd daemon start`, then `fwd gpus`. You should see every GPU with its free memory.
+   - If an allocation shows fewer GPUs than it holds, another non-overlap step is holding the rest (see Gotchas).
+6. **Arm the event watch** and re-arm it on every expiry:
+   `Monitor: tail -n0 -F $FWD_HOME/events.log | grep --line-buffered -E '"kind": "(failed|blocked|stall|alloc|daemon-error|retry|preempted|submit|done)"'`
+7. **Tell the other sessions the protocol.** Send each requesting session (`ListAgents`):
+   - submit with `fwd submit` or a message to you;
+   - never `srun` on the allocations themselves;
+   - commands must resume from their own checkpoint;
+   - give peak `gpu_mem`.
+
+## 2. Turning a request into jobs
+- **Size.** Ask for or measure the peak GPU memory (one short smoke run), and the runtime per GPU type. Use them for `gpu_mem` and `est_min`.
+- **Split into stages.** Keep GPU stages apart from CPU-bound stages (e.g. sample on GPU → FID statistics on CPU → short GPU metric), linked with `after`. A GPU must never wait idle on a CPU phase.
+- **Trainings** get `exclusive` and the fastest free GPU type. Evaluations pack onto shared GPUs by memory.
+- **Out of memory.** Give batch-dependent jobs a `batch_ladder` (`{batch}` in the command) so OOM steps down automatically.
+- **Evals of checkpoints that don't exist yet:** submit them now with `after_file=<ckpt>` and `producer=@<training>`.
+  - Each eval starts once its checkpoint file has been unchanged for 60 s.
+  - It is blocked if the training ends without writing the file.
+  - Make sure the trainer's checkpoint retention keeps these files.
+- **Trainers that launch their own background evals** bypass the queue. Turn that off (e.g. `--no-train-eval`) and queue the evals instead.
+- **Large grids:** write a spec generator (see `examples/eval_chain_grid.py`) and submit with `fwd submit --spec`. Order priorities by what the user will read first.
+- **Reply to the requester** with the job ids and an ETA based on measured speeds, then report progress at milestones.
+
+## 3. Handling events (the daemon has already applied the automatic part)
+| event | what you do |
+|---|---|
+| `failed` (class `code`) | `fwd log ID`. Diagnose, then send the requester the exact error and a suggested fix. Never edit their code. |
+| `failed` after retries (oom/transient) | Look for a pattern: same GPU or allocation? Disable a bad allocation (`fwd alloc disable`), or raise `gpu_mem` and `fwd retry`. |
+| `blocked` | A dependency failed. Fix that first, then `fwd release` the blocked jobs (or cancel them). |
+| `stall` | Check `fwd gpus` and the log tail. A CPU phase can be legitimately silent. Kill only with `fwd cancel ID`, and tell the requester. |
+| `alloc` (allocation gone or ending) | Its jobs requeue automatically. Tell the user that capacity dropped, and give the new ETA. |
+| `daemon-error` | Read `$FWD_HOME/daemon.log`. Fix it, then `fwd daemon stop` + `start`. Running jobs survive restarts. |
+| queue non-empty while a GPU is idle for over 5 min | Check the waiting jobs' `gpu_type`, `est_min` and `gpu_mem` constraints, the `max_jobs_per_gpu` cap, and `after_file` paths. |
+
+Keep the user informed in short status tables with one row per run and one column per stage or checkpoint, each cell ✓ or an ETA.
+
+## 4. Safety (non-negotiable)
+- **What you may kill:** only your own jobs, by id (`fwd cancel`). The daemon kills only its own `srun` process groups and its own recorded steps.
+  - Never `pkill`, or `pgrep` + kill, by pattern.
+  - Never `scancel` a whole allocation.
+- **Other users and other jobs:** never register, use or touch them.
+- **Deletes:** never delete files beyond what a job's own command does.
+- **Quota:** check disk quota before large sample-producing grids.
+- **Git:** don't commit or push the requesters' repositories.
+
+## 5. Gotchas learned the hard way
+- **NFS negative caching.** A file written on another node can look missing for a long time after you looked it up once. The daemon trusts `srun`'s return code, uses per-attempt exit files, and lists the directory before reading.
+- **`srun --overlap` GPU visibility.**
+  - An overlap step sees the allocation's GPUs only when no other non-overlap step holds them. A 2-GPU non-overlap step blocks overlap access to them.
+  - On some clusters overlap steps see only the first GPU.
+  - Always read the visible GPU list from `fwd gpus`.
+- **`srun` killed with SIGKILL leaves the step running.** The daemon scancels the step id recorded by `run_job.sh`, so a requeue never duplicates work.
+- **Replacing a list file other workers are reading** gives "Stale file handle". The queue is SQLite (WAL), so this can't happen.
+- **Several ad-hoc launchers on the same GPUs** cause OOM collisions, duplicate work and stale locks. That is why everything goes through one queue.
+- **Shared GPUs:** placement is by measured free memory, plus the declared memory of jobs started in the last 5 minutes, plus a 3 GiB margin. Over-packing then shows up as OOM and is retried, never silently.
