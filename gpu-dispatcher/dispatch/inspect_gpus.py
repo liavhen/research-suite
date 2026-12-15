@@ -119,8 +119,11 @@ def inspect(con, act=True):
             row = dict(alloc=a["name"], gpu=idx, used=used, total=total, util=util, procs=labels, jobs=[])
             key = f"{a['name']}:{idx}"
             if expected and util < 5:
-                state["idle"][key] = prev.get("idle", {}).get(key, 0) + 1
-                if state["idle"][key] >= 2:
+                ids = sorted(j["id"] for j in expected)        # idle only if the SAME jobs sat idle twice
+                before = prev.get("idle", {}).get(key) or {}
+                n = before.get("n", 0) + 1 if isinstance(before, dict) and before.get("ids") == ids else 1
+                state["idle"][key] = {"n": n, "ids": ids}
+                if n >= 2:
                     problems.append(("idle", f"{key}: {util:.0f}% util with {len(expected)} job(s) on it", None))
             if util >= 99 and used < 1:
                 problems.append(("stuck", f"{key}: 100% util but {used:.1f} GiB used", None))

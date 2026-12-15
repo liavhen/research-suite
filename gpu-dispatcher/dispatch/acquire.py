@@ -23,12 +23,37 @@ import os
 import re
 import time
 
-from dispatch.core import ACTIVE, config, event, file_ready, sh
+from dispatch.core import ACTIVE, config, event, file_ready, mark_loss, sh
 from dispatch.gpus import mem_gib, rank
 
 ACQ = {"none_found": 0.0}   # last time an armed acquisition found nothing it may request
 COOLDOWN = {}   # gpu type -> time until which we don't retry it (its request stayed pending)
-PART_BLOCK = {}  # partition -> time until which we don't request there (hit a per-user limit)
+
+
+def _blocks():
+    from dispatch.core import HOME
+    try:
+        return {k: v for k, v in json.loads((HOME / "partition_blocks.json").read_text()).items() if v > time.time()}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_blocks(b):
+    from dispatch.core import HOME
+    (HOME / "partition_blocks.json").write_text(json.dumps(b))
+
+
+def block_partition(part, seconds=3600):
+    b = _blocks()
+    b[part] = time.time() + seconds
+    _save_blocks(b)
+
+
+def unblock_partition(part):
+    """One of our allocations in `part` ended: our per-user quota there has room again."""
+    b = _blocks()
+    if b.pop(part, None) is not None:
+        _save_blocks(b)
 
 
 def cfg():
@@ -119,11 +144,20 @@ def maybe_acquire(con, last_loss, force_type=None):
     autos = con.execute("SELECT * FROM allocs WHERE auto=1").fetchall()
     pending = [a for a in autos if a["state"] in ("PENDING", None, "")]
     for a in pending:                                   # give up on requests that do not start
+        if a["ran"]:                                    # it RAN, then Slurm preempted + requeued it: capacity lost
+            sh(f"scancel {a['jobid']}")
+            unblock_partition(a["partition"] or "?")
+            con.execute("DELETE FROM allocs WHERE name=?", (a["name"],))
+            mark_loss()
+            event(con, "acquire", f"{a['name']} was preempted by Slurm (requeued as pending): released; its jobs "
+                  f"are requeued from their checkpoints", slack=True)
+            pending = []
+            continue
         rc, why, _ = sh(f"squeue -h -j {a['jobid']} -o %r")
         why = why.strip()
         if re.search(r"QOSMax|QOSGrp|AssocMax|AssocGrp|MaxGRESPerUser|MaxTRESPerUser|MaxCpuPerUser", why):
             sh(f"scancel {a['jobid']}")               # a per-user/account LIMIT: waiting will not help
-            PART_BLOCK[a["partition"] or "?"] = time.time() + 3600
+            block_partition(a["partition"] or "?")
             con.execute("DELETE FROM allocs WHERE name=?", (a["name"],))
             event(con, "acquire", f"{a['gpu_type']} request cancelled: {why} (a per-user limit on that partition); "
                   f"not requesting there for 60 min", slack=True)
@@ -157,7 +191,7 @@ def maybe_acquire(con, last_loss, force_type=None):
                 for j in waiting):
             continue
         for p in c["parts"]:                             # partitions in the configured order (e.g. priority first)
-            if free.get((p["name"], t), 0) <= 0 or PART_BLOCK.get(p["name"], 0) > time.time():
+            if free.get((p["name"], t), 0) <= 0 or _blocks().get(p["name"], 0) > time.time():
                 continue
             acct = f"-A {p['account']} " if p.get("account") else ""
             rc, out, err = sh(f"sbatch --parsable -p {p['name']} {acct}--gres=gpu:{t}:1 -c {c['cpus']} "
@@ -173,6 +207,29 @@ def maybe_acquire(con, last_loss, force_type=None):
                   f"max {mem_need:.0f} GiB", slack=True)
             return
     ACQ["none_found"] = time.time()                  # armed, but nothing requestable: overflow may kick in
+    drain_for_training(con, waiting, c)
+
+
+def drain_for_training(con, waiting, c):
+    """Trainings have priority over the eval pool for capacity. If an exclusive job waits and a partition is
+    blocked by our per-user quota, drain ONE eval-pool allocation there (no new jobs; release when empty)."""
+    trainings = [j for j in waiting if j["exclusive"] and j["waited"] > 120]
+    if not trainings:
+        return
+    if con.execute("SELECT 1 FROM allocs WHERE auto=1 AND drain=1").fetchone():
+        return                                          # one drain at a time
+    blocked = _blocks()
+    for a in con.execute("SELECT * FROM allocs WHERE auto=1 AND state='RUNNING' AND enabled=1").fetchall():
+        if a["partition"] not in blocked:
+            continue
+        hosts_training = con.execute(f"SELECT 1 FROM jobs WHERE alloc=? AND exclusive=1 AND status IN {ACTIVE}",
+                                     (a["name"],)).fetchone()
+        if hosts_training:
+            continue
+        con.execute("UPDATE allocs SET enabled=0, drain=1 WHERE name=?", (a["name"],))
+        event(con, "acquire", f"draining eval GPU {a['name']} ({a['partition']}): {trainings[0]['name']} needs the "
+              f"quota slot (trainings have priority)", slack=True)
+        return
 
 
 def maybe_release(con):
@@ -180,6 +237,13 @@ def maybe_release(con):
     _, n_ready, _ = ready_unplaced(con)
     for a in con.execute("SELECT * FROM allocs WHERE auto=1 AND state='RUNNING'").fetchall():
         busy = con.execute(f"SELECT COUNT(*) FROM jobs WHERE alloc=? AND status IN {ACTIVE}", (a["name"],)).fetchone()[0]
+        if not a["enabled"] and a["drain"] and not busy:         # drained for a training: give the quota back now
+            sh(f"scancel {a['jobid']}")
+            con.execute("DELETE FROM allocs WHERE name=?", (a["name"],))
+            unblock_partition(a["partition"] or "?")
+            event(con, "release", f"{a['name']} drained and released: its quota goes to a waiting training",
+                  slack=True)
+            continue
         if busy or n_ready:
             con.execute("UPDATE allocs SET idle_since=NULL WHERE name=?", (a["name"],))
             continue

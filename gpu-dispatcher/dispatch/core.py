@@ -84,7 +84,7 @@ def db():
     acols = {r[1] for r in con.execute("PRAGMA table_info(allocs)")}
     for col, typ in (("mode", "TEXT DEFAULT 'overlap'"), ("step_args", "TEXT"), ("step_gpu", "INTEGER"),
                      ("step_mem", "REAL"), ("auto", "INTEGER DEFAULT 0"), ("created", "REAL"), ("idle_since", "REAL"),
-                     ("partition", "TEXT")):
+                     ("partition", "TEXT"), ("ran", "INTEGER DEFAULT 0"), ("drain", "INTEGER DEFAULT 0")):
         if col not in acols:
             con.execute(f"ALTER TABLE allocs ADD COLUMN {col} {typ}")
     return con
@@ -222,6 +222,8 @@ def probe_alloc(con, a):
                     continue                       # visible but not ours
                 gpus.append(dict(index=int(f[0]), name=f[1], used=float(f[2]) / 1024, total=float(f[3]) / 1024,
                                  util=float(f[4]), minor=m))
+    if state == "RUNNING":
+        con.execute("UPDATE allocs SET ran=1 WHERE name=?", (a["name"],))
     con.execute("UPDATE allocs SET state=?, time_left_min=?, node=?, probe=?, probed=? WHERE name=?",
                 (state, parse_minutes(left), node, json.dumps(gpus), time.time(), a["name"]))
     return gpus

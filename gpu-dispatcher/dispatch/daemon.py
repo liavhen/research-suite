@@ -21,7 +21,7 @@ from dispatch.core import TERMINAL, last_loss, mark_loss
 from dispatch.digest import maybe_send
 from dispatch.inspect_gpus import inspect
 INSPECT_EVERY, LAST_INSPECT = 15 * 60, [0.0]
-from dispatch.acquire import maybe_acquire, maybe_release, overflow_active
+from dispatch.acquire import maybe_acquire, maybe_release, overflow_active, unblock_partition
 
 TICK, PROBE_EVERY, RAMP_MIN, MARGIN_GB, MAX_PREEMPT = 20, 60, 5, 3.0, 10
 PIDFILE, HEARTBEAT = HOME / "daemon.pid", HOME / "heartbeat"
@@ -87,7 +87,7 @@ def reconcile(con, allocs):
             rc = read_exit(exitf)
             finished = rc is not None
             gone = (j["host"] == socket.gethostname() and not alive(j["pid"])) or \
-                (allocs.get(j["alloc"]) or {}).get("state") == "GONE"
+                (allocs.get(j["alloc"]) or {"state": "GONE"}).get("state") in ("GONE", "PENDING")
             if not finished and gone:
                 t0 = LOST.setdefault(j["id"], time.time())
                 finished = time.time() - t0 > 60
@@ -242,6 +242,7 @@ def main():
                         if was and was != now and now != "RUNNING" and not (a.get("auto") and was == "PENDING"):
                             if was == "RUNNING":
                                 mark_loss()
+                                unblock_partition(a.get("partition") or "")   # our quota there freed up
                             event(con, "alloc", f"{a['name']} ({a['jobid']}): {was} -> {now}", slack=True)
                 last_probe = time.time()
                 allocs = {a["name"]: dict(a) for a in con.execute("SELECT * FROM allocs")}

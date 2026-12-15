@@ -161,6 +161,40 @@ class PolicyTest(unittest.TestCase):
         self.assertIn(("eval2", "pro_a", 0), self.launched)                # then exactly one guest
         self.assertEqual(len(self.launched), 3)
 
+    def test_preempted_auto_alloc_is_released_as_lost_capacity(self):
+        self.con.execute("INSERT INTO allocs (name, jobid, gpu_type, enabled, auto, state, ran, created) "
+                         "VALUES ('auto-H200-5', '5', 'H200', 1, 1, 'PENDING', 1, ?)", (time.time(),))
+        self.acq.maybe_acquire(self.con, last_loss=0)
+        self.assertIn("5", self.cl.cancelled)
+        self.assertNotIn("auto-H200-5", self.allocs())
+        self.assertGreater(self.core.last_loss(), time.time() - 60)
+
+    def test_partition_block_clears_when_our_capacity_there_is_lost(self):
+        self.acq.block_partition("public")
+        self.job("eval1", age_min=15)
+        self.acq.maybe_acquire(self.con, last_loss=0)
+        self.assertEqual(self.cl.submitted, [])                          # blocked
+        self.con.execute("INSERT INTO allocs (name, jobid, gpu_type, enabled, auto, state, ran, created, partition) "
+                         "VALUES ('auto-X-6', '6', 'PRO6000', 1, 1, 'PENDING', 1, ?, 'public')", (time.time(),))
+        self.acq.maybe_acquire(self.con, last_loss=0)                    # preempted alloc released -> unblock
+        self.acq.maybe_acquire(self.con, last_loss=0)
+        self.assertTrue(any("-p public" in c for c in self.cl.submitted))
+
+    def test_waiting_training_drains_an_eval_gpu_in_a_quota_blocked_partition(self):
+        self.cl.free = {("public", "H200"): 2}
+        self.acq.block_partition("public")
+        self.con.execute("INSERT INTO allocs (name, jobid, gpu_type, enabled, auto, state, ran, created, partition, "
+                         "probe, max_jobs_per_gpu, mode) VALUES ('auto-L40-7', '7', 'L40', 1, 1, 'RUNNING', 1, ?, "
+                         "'public', '[]', 2, 'overlap')", (time.time(),))
+        self.job("training", age_min=5, exclusive=1, gpu_mem=50)
+        self.acq.maybe_acquire(self.con, last_loss=time.time())
+        a = self.allocs()["auto-L40-7"]
+        self.assertEqual((a["enabled"], a["drain"]), (0, 1))                # drained, not killed
+        self.acq.maybe_release(self.con)                                    # empty -> released, quota back
+        self.assertIn("7", self.cl.cancelled)
+        self.acq.maybe_acquire(self.con, last_loss=time.time())
+        self.assertTrue(any("gpu:H200:1" in x and "-p public" in x for x in self.cl.submitted))
+
     def test_evals_go_to_free_pool_gpu_not_training_gpu(self):
         self.alloc("pro_a", gpus=1)
         self.alloc("evalbox", gpus=1, auto=1)
