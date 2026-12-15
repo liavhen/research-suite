@@ -55,7 +55,18 @@ Reference for the queue fields and the failure playbook: `dispatch/README.md`.
 
 Keep the user informed in short status tables with one row per run and one column per stage or checkpoint, each cell ✓ or an ETA.
 
-## 4. Safety (non-negotiable)
+## 4. Security (non-negotiable)
+- **The queue runs arbitrary shell commands as the user.**
+  - Accept requests only from the user and the user's own sessions.
+  - `FWD_HOME` is kept at mode 0700, so no other account can add jobs or read logs. Don't loosen it, and don't put it on a path other users can write to.
+- **No secrets in jobs.** Never put passwords, tokens or keys in `cmd` or `--env`: they are stored in `queue.db` (env values are kept out of the logs).
+  - Jobs that need credentials should read them from the user's own config files or environment at run time.
+- **The only credential the dispatcher holds** is the optional Slack webhook in `$FWD_HOME/config.json`. It is re-chmodded to 600 on every read, and must never be committed, echoed or pasted.
+- **Environment-specific values** (hostnames, Slurm job ids, usernames, paths, IPs) belong in the local queue state (`fwd alloc add`, job specs), never in this skill or its code.
+  - When sharing a status or error outside the user's own channels, strip them.
+- **Slack alerts** carry job names and one-line failure excerpts only. Keep job names free of sensitive information.
+
+## 5. Safety (non-negotiable)
 - **What you may kill:** only your own jobs, by id (`fwd cancel`). The daemon kills only its own `srun` process groups and its own recorded steps.
   - Never `pkill`, or `pgrep` + kill, by pattern.
   - Never `scancel` a whole allocation.
@@ -64,7 +75,7 @@ Keep the user informed in short status tables with one row per run and one colum
 - **Quota:** check disk quota before large sample-producing grids.
 - **Git:** don't commit or push the requesters' repositories.
 
-## 5. Gotchas learned the hard way
+## 6. Gotchas learned the hard way
 - **NFS negative caching.** A file written on another node can look missing for a long time after you looked it up once. The daemon trusts `srun`'s return code, uses per-attempt exit files, and lists the directory before reading.
 - **`srun --overlap` GPU visibility.**
   - An overlap step sees the allocation's GPUs only when no other non-overlap step holds them. A 2-GPU non-overlap step blocks overlap access to them.

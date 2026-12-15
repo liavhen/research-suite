@@ -69,6 +69,12 @@ fwd status [--tag cond3]  |  fwd show ID  |  fwd log ID  |  fwd cancel ID  |  fw
    - When an allocation ends, its jobs requeue automatically onto the remaining ones.
    - Disable an allocation before giving it back: `fwd alloc disable NAME`.
 
+## Security
+- **Private state:** `FWD_HOME` is private (0700). Every queued command runs as you, so no other account may write to the queue.
+- **No secrets in jobs:** never put credentials in `cmd` or `env`. They are stored in `queue.db`; env values are kept out of the logs.
+- **The one credential:** the Slack webhook. It lives only in `config.json`, which is kept at mode 600.
+- **No environment-specific values in the code:** hostnames, job ids, usernames and paths exist only in the local queue state.
+
 ## Safety
 - The daemon only ever kills **its own** `srun` processes, by their process group.
 - It never touches other users' jobs or Slurm jobs it didn't start.

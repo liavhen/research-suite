@@ -1,4 +1,4 @@
-"""EXAMPLE (from the fwdit-accel project; adapt PY, CWD and the commands to your project).
+"""EXAMPLE spec builder (adapt the three commands to your project).
 
 Spec builder: trainings + per-checkpoint eval chains (sample GPU -> DINOv2 GPU -> ADM CPU, strictly sequential:
 partial evals merge into one <npz>.eval.json). Prints a JSON spec for `fwd submit --spec`.
@@ -13,8 +13,6 @@ import argparse
 import json
 from pathlib import Path
 
-PY = "~/miniconda3/envs/fwdit/bin/python"
-CWD = "/home/liavhen/fwdit-accel/.claude/worktrees/cross-t-training"
 
 
 def main():
@@ -23,7 +21,9 @@ def main():
     p.add_argument("--ks", default=None, help="default: each run's own \"ckpts\" list")
     p.add_argument("--steps", default="12,8,24")
     p.add_argument("--s", default="0,1")
-    p.add_argument("--cwd", default=CWD)
+    p.add_argument("--cwd", required=True, help="project root the commands run in")
+    p.add_argument("--python", default="python", help="interpreter for the commands")
+    p.add_argument("--requester", default="requester")
     p.add_argument("--tag", default="cond3")
     p.add_argument("--n", type=int, default=10000)
     p.add_argument("--train-priority", type=int, default=10)
@@ -35,7 +35,7 @@ def main():
     for r in runs:
         spec.append(dict(name=r["name"], cmd=r.get("train_cmd") or r["cmd"], cwd=a.cwd, gpu_mem=r.get("gpu_mem", 45),
                          exclusive=r.get("exclusive", True),
-                         est_min=r.get("est_min"), priority=a.train_priority, tag=a.tag, requester="coding",
+                         est_min=r.get("est_min"), priority=a.train_priority, tag=a.tag, requester=a.requester,
                          notify_done=True, max_attempts=3, stall_min=30, gpu_type=r.get("gpu_type")))
     def run_ckpts(r):
         if ks:
@@ -53,16 +53,16 @@ def main():
         ck = ckmap[(rname, k)]
         prio = 5 if n == 12 else 3      # 12-step cells first
         spec += [
-            dict(name=f"{tag}:sample", cwd=a.cwd, tag=a.tag, requester="coding", priority=prio,
+            dict(name=f"{tag}:sample", cwd=a.cwd, tag=a.tag, requester=a.requester, priority=prio,
                  after_file=ck, producer=f"@{r['name']}", gpu_mem=30, batch_ladder=[64, 32, 16],
-                 cmd=f"{PY} -m scripts.sample_external cond_sit --ckpt {ck} --solver euler --steps {n} "
+                 cmd=f"{a.python} -m scripts.sample_external cond_sit --ckpt {ck} --solver euler --steps {n} "
                      f"--s {s} -n {a.n} --batch {{batch}} --tag {tag}"),
-            dict(name=f"{tag}:dino", cwd=a.cwd, tag=a.tag, requester="coding", priority=prio,
+            dict(name=f"{tag}:dino", cwd=a.cwd, tag=a.tag, requester=a.requester, priority=prio,
                  after=[f"@{tag}:sample"], gpu_mem=10,
-                 cmd=f"{PY} -m scripts.evaluate {npz} --skip-inception"),
-            dict(name=f"{tag}:adm", cwd=a.cwd, tag=a.tag, requester="coding", priority=prio, cpu=True,
+                 cmd=f"{a.python} -m scripts.evaluate {npz} --skip-inception"),
+            dict(name=f"{tag}:adm", cwd=a.cwd, tag=a.tag, requester=a.requester, priority=prio, cpu=True,
                  cpus=8, after=[f"@{tag}:dino"],
-                 cmd=f"{PY} -m scripts.evaluate {npz} --skip-dino && rm -f {npz}"),
+                 cmd=f"{a.python} -m scripts.evaluate {npz} --skip-dino && rm -f {npz}"),
         ]
     print(json.dumps(spec, indent=1))
 

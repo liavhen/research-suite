@@ -64,8 +64,13 @@ CREATE TABLE IF NOT EXISTS events (
 
 # ---- storage -------------------------------------------------------------------------------------------------------
 def db():
-    HOME.mkdir(parents=True, exist_ok=True)
-    LOGS.mkdir(exist_ok=True)
+    # The queue executes arbitrary commands as this user: its state must be private (no other user may add jobs or
+    # read logs). 0700 on FWD_HOME covers queue.db, logs/, events.log and config.json.
+    HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(HOME, 0o700)
+    LOGS.mkdir(exist_ok=True, mode=0o700)
+    if CONFIG.exists() and CONFIG.stat().st_mode & 0o077:
+        os.chmod(CONFIG, 0o600)             # holds the webhook (a credential)
     con = sqlite3.connect(DB, timeout=30, isolation_level=None)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
@@ -89,7 +94,10 @@ def file_ready(path, settle_s=60):
 
 
 def config():
+    """config.json: {"slack_webhook": "<url>"}. Secrets live only here (mode 600), never in jobs, logs or the repo."""
     try:
+        if CONFIG.stat().st_mode & 0o077:
+            os.chmod(CONFIG, 0o600)         # a webhook URL is a credential
         return json.loads(CONFIG.read_text())
     except (OSError, ValueError):
         return {}
@@ -190,9 +198,9 @@ def launch(con, j, a, gpu):
     inner = f"cd {shlex.quote(j['cwd'])} && export {exports} && {job_cmd(j)}"
     log = LOGS / f"{j['id']}.log"
     exitf, _ = attempt_files(j)    # per-attempt names: never unlinked/stat'ed early (NFS caches negative lookups)
-    with open(log, "a") as fh:
+    with open(log, "a") as fh:            # env VALUES are never written to logs (only their names)
         fh.write(f"\n===== fwdispatch attempt {j['attempts'] + j['preemptions'] + 1}  {time.strftime('%F %T')}  "
-                 f"alloc {a['name']} ({a['jobid']}) gpu {gpu}\n===== {inner}\n")
+                 f"alloc {a['name']} gpu {gpu}  env: {' '.join(sorted(env))}\n===== cd {j['cwd']} && {job_cmd(j)}\n")
     srun = ["srun", "--overlap", "--jobid", str(a["jobid"]), "--cpu-bind=none", "-n1", "-c", str(j["cpus"]),
             "bash", str(RUNNER), str(exitf), inner]
     p = subprocess.Popen(srun, stdout=open(log, "a"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,

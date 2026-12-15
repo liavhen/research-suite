@@ -145,7 +145,7 @@ def main():
     s.add_argument("--notify-done", action="store_true")
     s.add_argument("--requester")
     s.add_argument("--tag")
-    s.add_argument("--env", nargs="*", default=[])
+    s.add_argument("--env", nargs="*", default=[], help="K=V for the job (stored in queue.db: never secrets)")
     s.add_argument("--hold", action="store_true")
     s.add_argument("--after-file", help="wait until this file exists and is unchanged for 60 s (relative to --cwd)")
     s.add_argument("--producer", help="job id (or @name in a spec) that writes --after-file: if it ends without the "
