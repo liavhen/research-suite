@@ -10,7 +10,9 @@
   log ID [-n 40]                   tail of a job log    events [-n 30]
   cancel ID..  |  retry ID..  |  hold ID..  |  release ID..  |  prio ID P
   alloc add NAME JOBID [--gpu-type PRO6000] [--max-jobs-per-gpu 4]  |  alloc list  |  alloc enable/disable NAME
+  alloc add NAME JOBID --mode step --step-args '--gres=gpu:2' --step-gpu 1 --step-mem 140   (GPU overlap can't see)
   gpus                             last probe per GPU (+ our jobs on it)
+  acquire [--now]                  free GPUs by type (config "acquire"); --now requests one allocation
   daemon start | stop | status
 """
 import argparse
@@ -167,12 +169,19 @@ def main():
     pr.add_argument("id", type=int)
     pr.add_argument("p", type=int)
     al = sub.add_parser("alloc")
-    al.add_argument("op", choices=["add", "list", "enable", "disable", "remove"])
+    al.add_argument("op", choices=["add", "list", "enable", "disable", "remove", "release"])
     al.add_argument("name", nargs="?")
     al.add_argument("jobid", nargs="?")
     al.add_argument("--gpu-type")
     al.add_argument("--max-jobs-per-gpu", type=int, default=4)
+    al.add_argument("--mode", choices=["overlap", "step"], default="overlap",
+                    help="step: a GPU overlap steps can't see, reached by a regular step (one job at a time)")
+    al.add_argument("--step-args", default="", help="mode step: extra srun args, e.g. '--gres=gpu:2'")
+    al.add_argument("--step-gpu", type=int, help="mode step: CUDA index inside that step")
+    al.add_argument("--step-mem", type=float, help="mode step: GPU memory in GiB")
     sub.add_parser("gpus")
+    aq = sub.add_parser("acquire")
+    aq.add_argument("--now", action="store_true", help="request one allocation now (ignores the trigger)")
     dm = sub.add_parser("daemon")
     dm.add_argument("op", choices=["start", "stop", "status"])
     a = p.parse_args()
@@ -236,18 +245,46 @@ def main():
         con.execute("UPDATE jobs SET priority=? WHERE id=?", (a.p, a.id))
     elif a.c == "alloc":
         if a.op == "add":
-            con.execute("INSERT OR REPLACE INTO allocs (name, jobid, gpu_type, max_jobs_per_gpu, enabled) "
-                        "VALUES (?,?,?,?,1)", (a.name, a.jobid, a.gpu_type, a.max_jobs_per_gpu))
+            if a.mode == "step" and (a.step_gpu is None or not a.step_mem):
+                sys.exit("--mode step needs --step-gpu and --step-mem")
+            con.execute("INSERT OR REPLACE INTO allocs (name, jobid, gpu_type, max_jobs_per_gpu, enabled, mode, "
+                        "step_args, step_gpu, step_mem) VALUES (?,?,?,?,1,?,?,?,?)",
+                        (a.name, a.jobid, a.gpu_type, 1 if a.mode == "step" else a.max_jobs_per_gpu, a.mode,
+                         a.step_args, a.step_gpu, a.step_mem))
             event(con, "alloc", f"added {a.name} = slurm job {a.jobid}")
         elif a.op in ("enable", "disable"):
             con.execute("UPDATE allocs SET enabled=? WHERE name=?", (int(a.op == "enable"), a.name))
             event(con, "alloc", f"{a.op}d {a.name}")
         elif a.op == "remove":
             con.execute("DELETE FROM allocs WHERE name=?", (a.name,))
+        elif a.op == "release":            # only allocations the dispatcher acquired itself
+            r = con.execute("SELECT * FROM allocs WHERE name=?", (a.name,)).fetchone()
+            if not r or not r["auto"]:
+                sys.exit("release: only auto-acquired allocations (yours are never cancelled by fwd)")
+            busy = con.execute(f"SELECT COUNT(*) FROM jobs WHERE alloc=? AND status IN {ACTIVE}", (a.name,)).fetchone()[0]
+            if busy:
+                sys.exit(f"{a.name} still runs {busy} job(s)")
+            subprocess.run(["scancel", str(r["jobid"])])
+            con.execute("DELETE FROM allocs WHERE name=?", (a.name,))
+            event(con, "release", f"{a.name} (job {r['jobid']}) released by hand")
         else:
             cmd_gpus(con)
     elif a.c == "gpus":
         cmd_gpus(con)
+    elif a.c == "acquire":
+        from dispatch.acquire import cfg, free_gpus, maybe_acquire, ready_unplaced
+        from dispatch.gpus import mem_gib, rank
+        c = cfg()
+        free = free_gpus(c["parts"])
+        print(f"acquire enabled={c['enabled']} trigger={c['trigger']} partitions={[p['name'] for p in c['parts']]}")
+        for (part, t), n in sorted(free.items(), key=lambda kv: (rank(kv[0][1], c["prio"]), kv[0][0])):
+            print(f"  #{rank(t, c['prio']):<2} {t:10} {part:12} free {n:3}  ({mem_gib(t, c['mem'])} GiB)")
+        mem, n, _ = ready_unplaced(con)
+        print(f"waiting ready GPU jobs: {n} (max {mem:.0f} GiB)")
+        if a.now:
+            if not n:
+                sys.exit("nothing waiting: not acquiring")
+            maybe_acquire(con, time.time())
     elif a.c == "daemon":
         d = daemon_alive()
         if a.op == "status":

@@ -69,6 +69,15 @@ fwd status [--tag cond3]  |  fwd show ID  |  fwd log ID  |  fwd cancel ID  |  fw
    - When an allocation ends, its jobs requeue automatically onto the remaining ones.
    - Disable an allocation before giving it back: `fwd alloc disable NAME`.
 
+## Capacity acquisition (optional; `"acquire"` in config.json)
+- **Trigger:** after a preemption or a lost allocation, while ready GPU jobs can't be placed.
+- **Request:** 1 GPU of the best free type that fits a waiting job (its `gpu_type` and `gpu_mem`).
+  - Order: your `gpu_priority`, then the rest by speed.
+  - Partitions are tried in the configured order, using `sbatch --wrap 'sleep infinity'` (job name `fwd-auto`).
+- **Fallback:** a request still pending after `pending_timeout_min` is cancelled, and the next type is tried.
+- **Release:** idle auto-acquired allocations are released after `idle_release_min`. Your own registered allocations are never cancelled.
+- **Commands:** `fwd acquire` lists free GPUs by type; `--now` forces one request. `fwd alloc release NAME` releases an auto allocation.
+
 ## Security
 - **Private state:** `FWD_HOME` is private (0700). Every queued command runs as you, so no other account may write to the queue.
 - **No secrets in jobs:** never put credentials in `cmd` or `env`. They are stored in `queue.db`; env values are kept out of the logs.

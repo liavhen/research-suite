@@ -21,9 +21,22 @@ Reference for the queue fields and the failure playbook: `dispatch/README.md`.
    - Ask the user which ones are yours to use. Never register someone else's.
 5. **Start and check the daemon.** `fwd daemon start`, then `fwd gpus`. You should see every GPU with its free memory.
    - If an allocation shows fewer GPUs than it holds, another non-overlap step is holding the rest (see Gotchas).
-6. **Arm the event watch** and re-arm it on every expiry:
+6. **Optional: capacity acquisition.** Add an `"acquire"` block to `config.json` (format in `dispatch/acquire.py`). It holds:
+   - optionally, a GPU-type priority override (default: the generic ranking in `dispatch/gpus.py`, by DL training throughput: B200 > H200 > H100 > RTX PRO 6000 > L40S > A100 > L40 > ...);
+   - the partitions and accounts to try, priority partition first;
+   - per-allocation CPU, memory and time;
+   - `max_auto_allocs`.
+
+   After a preemption or a lost allocation, while ready jobs can't be placed, the daemon:
+   - requests 1 GPU of the best free type that fits a waiting job, via `sbatch --wrap 'sleep infinity'`, job name `fwd-auto`;
+   - cancels a request still pending after 5 min and tries the next type;
+   - registers the allocation once it runs;
+   - releases auto-acquired allocations after 30 idle minutes.
+
+   `fwd acquire` shows free GPUs by type; `fwd acquire --now` forces one request. It never releases the user's own allocations.
+7. **Arm the event watch** and re-arm it on every expiry:
    `Monitor: tail -n0 -F $FWD_HOME/events.log | grep --line-buffered -E '"kind": "(failed|blocked|stall|alloc|daemon-error|retry|preempted|submit|done)"'`
-7. **Tell the other sessions the protocol.** Send each requesting session (`ListAgents`):
+8. **Tell the other sessions the protocol.** Send each requesting session (`ListAgents`):
    - submit with `fwd submit` or a message to you;
    - never `srun` on the allocations themselves;
    - commands must resume from their own checkpoint;
@@ -49,7 +62,8 @@ Reference for the queue fields and the failure playbook: `dispatch/README.md`.
 | `failed` after retries (oom/transient) | Look for a pattern: same GPU or allocation? Disable a bad allocation (`fwd alloc disable`), or raise `gpu_mem` and `fwd retry`. |
 | `blocked` | A dependency failed. Fix that first, then `fwd release` the blocked jobs (or cancel them). |
 | `stall` | Check `fwd gpus` and the log tail. A CPU phase can be legitimately silent. Kill only with `fwd cancel ID`, and tell the requester. |
-| `alloc` (allocation gone or ending) | Its jobs requeue automatically. Tell the user that capacity dropped, and give the new ETA. |
+| `alloc` (allocation gone or ending) | Its jobs requeue automatically. If acquisition is on, check the `acquire` events: a replacement should be requested within a tick. Tell the user that capacity dropped, what was acquired, and the new ETA. |
+| `acquire` / `release` | Report the requested type and partition. If requests keep timing out, the cluster is full: say so, and consider `trigger: always` only if the user wants it. |
 | `daemon-error` | Read `$FWD_HOME/daemon.log`. Fix it, then `fwd daemon stop` + `start`. Running jobs survive restarts. |
 | queue non-empty while a GPU is idle for over 5 min | Check the waiting jobs' `gpu_type`, `est_min` and `gpu_mem` constraints, the `max_jobs_per_gpu` cap, and `after_file` paths. |
 

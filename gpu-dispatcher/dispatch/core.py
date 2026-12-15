@@ -79,6 +79,11 @@ def db():
     for col, typ in (("wait_file", "TEXT"), ("producer", "INTEGER")):   # migrations
         if col not in cols:
             con.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
+    acols = {r[1] for r in con.execute("PRAGMA table_info(allocs)")}
+    for col, typ in (("mode", "TEXT DEFAULT 'overlap'"), ("step_args", "TEXT"), ("step_gpu", "INTEGER"),
+                     ("step_mem", "REAL"), ("auto", "INTEGER DEFAULT 0"), ("created", "REAL"), ("idle_since", "REAL")):
+        if col not in acols:
+            con.execute(f"ALTER TABLE allocs ADD COLUMN {col} {typ}")
     return con
 
 
@@ -91,6 +96,20 @@ def file_ready(path, settle_s=60):
         return time.time() - p.stat().st_mtime > settle_s
     except OSError:
         return False
+
+
+LOSS = HOME / "last_capacity_loss"
+
+
+def mark_loss():
+    LOSS.write_text(f"{time.time()}\n")
+
+
+def last_loss():
+    try:
+        return float(LOSS.read_text())
+    except (OSError, ValueError):
+        return 0.0
 
 
 def config():
@@ -158,7 +177,13 @@ def probe_alloc(con, a):
         return None
     state, left, node = out.strip().split("|")
     gpus = []
-    if state == "RUNNING":
+    if state == "RUNNING" and a.get("mode") == "step":
+        # A GPU that overlap steps cannot see (held by the allocation's own steps): reached by a regular
+        # (non-overlap) step with step_args, pinned to CUDA index step_gpu. Not probed (a probe step would queue
+        # behind our own job); one job at a time, so its memory is all ours.
+        gpus = [dict(index=a["step_gpu"], name=a["gpu_type"] or "GPU", used=0.0, total=a["step_mem"] or 80.0,
+                     util=0.0)]
+    elif state == "RUNNING":
         q = ("nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu "
              "--format=csv,noheader,nounits")
         rc, out, err = sh(f"srun --overlap --jobid {a['jobid']} --cpu-bind=none -c1 -n1 bash -c {shlex.quote(q)}",
@@ -201,8 +226,12 @@ def launch(con, j, a, gpu):
     with open(log, "a") as fh:            # env VALUES are never written to logs (only their names)
         fh.write(f"\n===== fwdispatch attempt {j['attempts'] + j['preemptions'] + 1}  {time.strftime('%F %T')}  "
                  f"alloc {a['name']} gpu {gpu}  env: {' '.join(sorted(env))}\n===== cd {j['cwd']} && {job_cmd(j)}\n")
-    srun = ["srun", "--overlap", "--jobid", str(a["jobid"]), "--cpu-bind=none", "-n1", "-c", str(j["cpus"]),
-            "bash", str(RUNNER), str(exitf), inner]
+    if a.get("mode") == "step":    # regular step: gets the GPUs overlap steps can't see; blocks other such steps
+        srun = ["srun", "--jobid", str(a["jobid"]), *shlex.split(a["step_args"] or ""), "--cpu-bind=none", "-n1",
+                "-c", str(j["cpus"]), "bash", str(RUNNER), str(exitf), inner]
+    else:
+        srun = ["srun", "--overlap", "--jobid", str(a["jobid"]), "--cpu-bind=none", "-n1", "-c", str(j["cpus"]),
+                "bash", str(RUNNER), str(exitf), inner]
     p = subprocess.Popen(srun, stdout=open(log, "a"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                          start_new_session=True)
     con.execute("UPDATE jobs SET status='running', alloc=?, gpu=?, host=?, pid=?, started=?, stall_warned=NULL "

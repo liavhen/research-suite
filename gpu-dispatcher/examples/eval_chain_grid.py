@@ -27,6 +27,8 @@ def main():
     p.add_argument("--tag", default="cond3")
     p.add_argument("--n", type=int, default=10000)
     p.add_argument("--train-priority", type=int, default=10)
+    p.add_argument("--adm-gpu-type", default="", help="run the metric stage on this GPU type (default: CPU job)")
+    p.add_argument("--adm-gpu-mem", type=float, default=8)
     a = p.parse_args()
     runs = json.load(open(a.runs))
     ks = [int(x) for x in a.ks.split(",")] if a.ks else None
@@ -60,8 +62,10 @@ def main():
             dict(name=f"{tag}:dino", cwd=a.cwd, tag=a.tag, requester=a.requester, priority=prio,
                  after=[f"@{tag}:sample"], gpu_mem=10,
                  cmd=f"{a.python} -m scripts.evaluate {npz} --skip-inception"),
-            dict(name=f"{tag}:adm", cwd=a.cwd, tag=a.tag, requester=a.requester, priority=prio, cpu=True,
-                 cpus=8, after=[f"@{tag}:dino"],
+            dict(name=f"{tag}:adm", cwd=a.cwd, tag=a.tag, requester=a.requester, priority=prio,
+                 after=[f"@{tag}:dino"],
+                 **(dict(gpu_type=a.adm_gpu_type, gpu_mem=a.adm_gpu_mem, env={"FWA_ADM_GPU": "1"})
+                    if a.adm_gpu_type else dict(cpu=True, cpus=8)),
                  cmd=f"{a.python} -m scripts.evaluate {npz} --skip-dino && rm -f {npz}"),
         ]
     print(json.dumps(spec, indent=1))

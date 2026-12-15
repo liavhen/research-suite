@@ -17,7 +17,8 @@ import time
 
 from dispatch.core import (ACTIVE, HOME, LOGS, alive, attempt_files, classify, db, event, kill_job, launch,
                            probe_alloc, read_exit, file_ready)
-from dispatch.core import TERMINAL
+from dispatch.core import TERMINAL, last_loss, mark_loss
+from dispatch.acquire import maybe_acquire, maybe_release
 
 TICK, PROBE_EVERY, RAMP_MIN, MARGIN_GB, MAX_PREEMPT = 20, 60, 5, 3.0, 10
 PIDFILE, HEARTBEAT = HOME / "daemon.pid", HOME / "heartbeat"
@@ -36,6 +37,7 @@ def finish(con, j, rc):
     upd = dict(exit_code=rc, failure=f"{cls}: {why}", ended=time.time(), pid=None)
     attempts, preempt, status = j["attempts"], j["preemptions"], "queued"
     if cls == "preempted":
+        mark_loss()                             # arms capacity acquisition (dispatch/acquire.py)
         preempt += 1
         if preempt > MAX_PREEMPT:
             status = "failed"
@@ -195,13 +197,17 @@ def main():
                         was = a["state"]
                         probe_alloc(con, a)
                         now = con.execute("SELECT state FROM allocs WHERE name=?", (a["name"],)).fetchone()[0]
-                        if was and was != now and now != "RUNNING":
+                        if was and was != now and now != "RUNNING" and not (a.get("auto") and was == "PENDING"):
+                            if was == "RUNNING":
+                                mark_loss()
                             event(con, "alloc", f"{a['name']} ({a['jobid']}): {was} -> {now}", slack=True)
                 last_probe = time.time()
                 allocs = {a["name"]: dict(a) for a in con.execute("SELECT * FROM allocs")}
             reconcile(con, allocs)
             block_orphans(con)
             schedule(con, allocs)
+            maybe_acquire(con, last_loss())
+            maybe_release(con)
             HEARTBEAT.write_text(f"{time.time()}\n")
         except Exception as e:   # noqa: BLE001  keep the daemon alive, but say so
             event(con, "daemon-error", repr(e)[:300], slack=True)
