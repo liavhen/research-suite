@@ -23,6 +23,7 @@ LOGS = HOME / "logs"
 DB = HOME / "queue.db"
 EVENTS = HOME / "events.log"
 CONFIG = HOME / "config.json"
+SLACK_QUEUE = HOME / "slack_queue.jsonl"
 RUNNER = Path(__file__).resolve().parent / "run_job.sh"
 
 ACTIVE = ("starting", "running")
@@ -76,7 +77,8 @@ def db():
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
     cols = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
-    for col, typ in (("wait_file", "TEXT"), ("producer", "INTEGER")):   # migrations
+    for col, typ in (("wait_file", "TEXT"), ("producer", "INTEGER"), ("grp", "TEXT"), ("token", "TEXT"),
+                     ("token_limit", "INTEGER"), ("token_release", "INTEGER"), ("launch_tag", "TEXT")):   # migrations
         if col not in cols:
             con.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
     acols = {r[1] for r in con.execute("PRAGMA table_info(allocs)")}
@@ -129,8 +131,9 @@ def event(con, kind, msg, job=None, slack=False):
                        "msg": msg})
     with open(EVENTS, "a") as fh:
         fh.write(line + "\n")
-    if slack:
-        notify(f"[fwdispatch] {kind}" + (f" #{job}" if job else "") + f": {msg}")
+    if slack:                      # never sent one by one: batched by dispatch/digest.py (urgent batch / digest)
+        with open(SLACK_QUEUE, "a") as fh:
+            fh.write(line + "\n")
 
 
 def notify(text):
@@ -199,10 +202,12 @@ def probe_alloc(con, a):
 
 
 # ---- launching -----------------------------------------------------------------------------------------------------
-def attempt_files(j):
-    """Per-attempt exit/step files: a late write from an orphaned earlier step can never be mistaken for this one."""
-    n = j["attempts"] + j["preemptions"]
-    return LOGS / f"{j['id']}.{n}.exit", LOGS / f"{j['id']}.{n}.step"
+def attempt_files(j, tag=None):
+    """Per-LAUNCH exit/step files, named by a unique launch tag (ms timestamp). Never reused, even after `fwd retry`
+    resets the attempt counter, so an old exit file can never be mistaken for the running launch's."""
+    keys = j.keys() if hasattr(j, "keys") else j
+    tag = tag or (j["launch_tag"] if "launch_tag" in keys and j["launch_tag"] else j["attempts"] + j["preemptions"])
+    return LOGS / f"{j['id']}.{tag}.exit", LOGS / f"{j['id']}.{tag}.step"
 
 
 def job_cmd(j):
@@ -217,12 +222,17 @@ def launch(con, j, a, gpu):
     """Detached `srun --overlap` step running run_job.sh (writes logs/<id>.exit on exit)."""
     env = json.loads(j["env"] or "{}")
     env.update(FWD_JOB_ID=str(j["id"]), FWD_ATTEMPT=str(j["attempts"] + j["preemptions"]))
+    # torchrun / torch.distributed rendezvous: one port per job, or jobs sharing a node collide on 29500
+    port = str(20000 + (j["id"] * 7) % 20000)
+    env.setdefault("MASTER_PORT", port)
+    env.setdefault("PET_MASTER_PORT", port)
     if j["kind"] == "gpu":
         env["CUDA_VISIBLE_DEVICES"] = str(gpu)
     exports = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items())
     inner = f"cd {shlex.quote(j['cwd'])} && export {exports} && {job_cmd(j)}"
     log = LOGS / f"{j['id']}.log"
-    exitf, _ = attempt_files(j)    # per-attempt names: never unlinked/stat'ed early (NFS caches negative lookups)
+    tag = str(int(time.time() * 1000))
+    exitf, _ = attempt_files(j, tag)   # fresh name per launch; never stat'ed early (NFS caches negative lookups)
     with open(log, "a") as fh:            # env VALUES are never written to logs (only their names)
         fh.write(f"\n===== fwdispatch attempt {j['attempts'] + j['preemptions'] + 1}  {time.strftime('%F %T')}  "
                  f"alloc {a['name']} gpu {gpu}  env: {' '.join(sorted(env))}\n===== cd {j['cwd']} && {job_cmd(j)}\n")
@@ -234,9 +244,9 @@ def launch(con, j, a, gpu):
                 "bash", str(RUNNER), str(exitf), inner]
     p = subprocess.Popen(srun, stdout=open(log, "a"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                          start_new_session=True)
-    con.execute("UPDATE jobs SET status='running', alloc=?, gpu=?, host=?, pid=?, started=?, stall_warned=NULL "
-                "WHERE id=?", (a["name"], gpu if j["kind"] == "gpu" else None, socket.gethostname(), p.pid,
-                               time.time(), j["id"]))
+    con.execute("UPDATE jobs SET status='running', alloc=?, gpu=?, host=?, pid=?, started=?, stall_warned=NULL, "
+                "launch_tag=? WHERE id=?", (a["name"], gpu if j["kind"] == "gpu" else None, socket.gethostname(),
+                                            p.pid, time.time(), tag, j["id"]))
     event(con, "start", f"{j['name']} on {a['name']}" + (f" gpu{gpu}" if j["kind"] == "gpu" else " (cpu)"), j["id"])
     return p
 
@@ -283,7 +293,7 @@ PATTERNS = [   # (class, regex) -- first match on the log tail of the last attem
     ("preempted", r"DUE TO PREEMPTION|DUE TO TIME LIMIT|Force Terminated|STEP \S+ ON \S+ CANCELLED|"
                   r"Job step aborted|step creation (temporarily )?disabled|Unable to create step|"
                   r"Job \d+ no longer exists|Invalid job id specified|NODE_FAIL"),
-    ("transient", r"No CUDA GPUs are available|Stale file handle|Input/output error|NCCL error|"
+    ("transient", r"EADDRINUSE|address already in use|No CUDA GPUs are available|Stale file handle|Input/output error|NCCL error|"
                   r"Connection (reset|refused|timed out)|Temporary failure in name resolution|"
                   r"CUDA error: (an illegal memory access|unspecified launch failure)|ECC error|Xid|"
                   r"BlockingIOError|Too many open files|EOFError"),

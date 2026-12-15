@@ -4,6 +4,8 @@
            [--cpus 4] [--est-min 120] [--priority 0] [--after 12,13] [--batch-ladder 64,32,16] [--max-attempts 3]
            [--stall-min 30] [--notify-done] [--requester coding] [--tag cond3] [--env K=V ...] [--hold]
            [--after-file run/model000008000.pt --producer ID]   wait for a checkpoint written by a running job
+           spec-only keys: "group" (at most one job of a group per GPU), "token" + "token_limit" + "token_release"
+           (at most N started holders whose release job, e.g. the chain's last stage, has not ended)
   submit   --spec jobs.json        list of job dicts (same keys, deps by "after": [id | "@name-in-this-file"],
                                    "after_file": path, "producer": id | "@name")
   status   [--all] [--tag T]       queue table          show ID      one job + failure + log path
@@ -28,7 +30,7 @@ from dispatch.core import ACTIVE, HOME, LOGS, TERMINAL, alive, db, event, kill_j
 
 FIELDS = ("name", "requester", "tag", "cwd", "cmd", "env", "kind", "gpu_mem", "exclusive", "gpu_type", "cpus",
           "est_min", "priority", "deps", "batch_ladder", "max_attempts", "stall_min", "notify_done", "status",
-          "wait_file", "producer")
+          "wait_file", "producer", "grp", "token", "token_limit")
 
 
 def add_job(con, d, names):
@@ -51,7 +53,8 @@ def add_job(con, d, names):
                wait_file=os.path.abspath(os.path.join(d.get("cwd") or os.getcwd(), d["after_file"]))
                if d.get("after_file") else None,
                producer=(names[d["producer"][1:]] if isinstance(d.get("producer"), str) and d["producer"].startswith("@")
-                         else (int(d["producer"]) if d.get("producer") else None)))
+                         else (int(d["producer"]) if d.get("producer") else None)),
+               grp=d.get("group"), token=d.get("token"), token_limit=d.get("token_limit"))
     if row["batch_ladder"] and "{batch}" not in row["cmd"]:
         sys.exit("--batch-ladder needs a {batch} placeholder in --cmd")
     if not Path(row["cwd"]).is_dir():
@@ -191,7 +194,15 @@ def main():
         names = {}
         if a.spec:
             specs = json.loads(Path(a.spec).read_text())
-            ids = [add_job(con, d, names) for d in (specs if isinstance(specs, list) else [specs])]
+            specs = specs if isinstance(specs, list) else [specs]
+            con.execute("BEGIN")                  # all or nothing: the daemon never sees half a spec
+            ids = [add_job(con, d, names) for d in specs]
+            for jid, d in zip(ids, specs):        # token_release may point FORWARD (e.g. to the chain's last job)
+                rel = d.get("token_release")
+                if rel:
+                    rid = names[rel[1:]] if isinstance(rel, str) and rel.startswith("@") else int(rel)
+                    con.execute("UPDATE jobs SET token_release=? WHERE id=?", (rid, jid))
+            con.execute("COMMIT")
         else:
             if not a.cmd:
                 sys.exit("--cmd or --spec required")
@@ -293,6 +304,8 @@ def main():
         elif a.op == "start":
             if d and d["alive"]:
                 sys.exit(f"already running: pid {d['pid']}")
+            if (HOME / "daemon.stop").exists():   # a stale stop request would kill the new daemon at its first tick
+                (HOME / "daemon.stop").unlink()
             root = Path(__file__).resolve().parent.parent
             log = open(HOME / "daemon.log", "a")
             subprocess.Popen([sys.executable, "-m", "dispatch.daemon"], cwd=root, stdout=log, stderr=subprocess.STDOUT,

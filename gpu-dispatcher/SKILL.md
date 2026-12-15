@@ -90,6 +90,11 @@ Keep the user informed in short status tables with one row per run and one colum
 - **Git:** don't commit or push the requesters' repositories.
 
 ## 6. Gotchas learned the hard way
+- **Restart the daemon carefully.** `fwd daemon stop`, then wait until `fwd daemon status` says not running AND no `dispatch.daemon` process is left, then `fwd daemon start`.
+  - Two daemons at once launch duplicates.
+  - Launch files are tagged per launch, so a retried job never inherits an old exit code.
+- **Acquisition counts only jobs that could run now.** A job waiting on `after_file` is not demand.
+- **Slack stays quiet.** Digest plus batched urgent alerts, never per event; users find per-event alerts unbearable.
 - **NFS negative caching.** A file written on another node can look missing for a long time after you looked it up once. The daemon trusts `srun`'s return code, uses per-attempt exit files, and lists the directory before reading.
 - **`srun --overlap` GPU visibility.**
   - An overlap step sees the allocation's GPUs only when no other non-overlap step holds them. A 2-GPU non-overlap step blocks overlap access to them.

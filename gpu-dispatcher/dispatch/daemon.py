@@ -18,6 +18,7 @@ import time
 from dispatch.core import (ACTIVE, HOME, LOGS, alive, attempt_files, classify, db, event, kill_job, launch,
                            probe_alloc, read_exit, file_ready)
 from dispatch.core import TERMINAL, last_loss, mark_loss
+from dispatch.digest import maybe_send
 from dispatch.acquire import maybe_acquire, maybe_release
 
 TICK, PROBE_EVERY, RAMP_MIN, MARGIN_GB, MAX_PREEMPT = 20, 60, 5, 3.0, 10
@@ -103,6 +104,7 @@ def reconcile(con, allocs):
 
 
 def block_orphans(con):
+    blocked = {}
     rows = con.execute("SELECT * FROM jobs WHERE status='queued'").fetchall()
     st = {r["id"]: r["status"] for r in con.execute("SELECT id, status FROM jobs")}
     for j in rows:
@@ -112,7 +114,11 @@ def block_orphans(con):
             bad.append(j["producer"])           # producer ended without writing the file
         if bad:
             con.execute("UPDATE jobs SET status='blocked', note=? WHERE id=?", (f"dep {bad} failed", j["id"]))
-            event(con, "blocked", f"{j['name']}: dependency {bad} failed/cancelled", j["id"], slack=True)
+            event(con, "blocked", f"{j['name']}: dependency {bad} failed/cancelled", j["id"])
+            blocked.setdefault(tuple(bad), []).append(j["id"])
+    for bad, ids in blocked.items():              # one summary per failed dependency (goes into the digest)
+        event(con, "blocked-summary", f"{len(ids)} job(s) wait on failed/cancelled {list(bad)} "
+              f"(#{ids[0]}..#{ids[-1]})", slack=True)
 
 
 def gpu_view(con, allocs):
@@ -123,7 +129,7 @@ def gpu_view(con, allocs):
         if not a["enabled"] or a["state"] != "RUNNING":
             continue
         for g in json.loads(a["probe"] or "[]"):
-            view[(a["name"], g["index"])] = dict(total=g["total"], used=g["used"], n=0, excl=False,
+            view[(a["name"], g["index"])] = dict(total=g["total"], used=g["used"], n=0, excl=False, groups=set(),
                                                  type=a["gpu_type"] or g["name"], name=g["name"],
                                                  cap=a["max_jobs_per_gpu"], left=a["time_left_min"])
     for j in running:
@@ -132,6 +138,8 @@ def gpu_view(con, allocs):
             continue
         v["n"] += 1
         v["excl"] |= bool(j["exclusive"])
+        if j["grp"]:
+            v["groups"].add(j["grp"])
         if time.time() - (j["started"] or 0) < RAMP_MIN * 60:   # still loading: its memory may not show yet
             v["used"] += j["gpu_mem"]
     return view
@@ -145,16 +153,32 @@ def schedule(con, allocs):
     if not queue:
         return
     view = gpu_view(con, allocs)
+    tokens = {}                                   # token -> in use: started holders whose release job is not over
+    for r in con.execute("SELECT j.token, r.status AS rs FROM jobs j LEFT JOIN jobs r ON r.id = j.token_release "
+                         f"WHERE j.token IS NOT NULL AND j.status IN {ACTIVE + ('done',)}"):
+        if r["rs"] not in TERMINAL:
+            tokens[r["token"]] = tokens.get(r["token"], 0) + 1
+
+    def token_ok(j):
+        return not j["token"] or tokens.get(j["token"], 0) < (j["token_limit"] or 1)
+
+    def take_token(j):
+        if j["token"]:
+            tokens[j["token"]] = tokens.get(j["token"], 0) + 1
+
     cpu_busy = {a: 0 for a in allocs}
     for r in con.execute(f"SELECT alloc, cpus FROM jobs WHERE status IN {ACTIVE} AND kind='cpu'"):
         cpu_busy[r["alloc"]] = cpu_busy.get(r["alloc"], 0) + 1
     for j in queue:
+        if not token_ok(j):
+            continue
         if j["kind"] == "cpu":
             ok = [a for a in allocs.values() if a["enabled"] and a["state"] == "RUNNING"
                   and cpu_busy.get(a["name"], 0) < 6 and (j["est_min"] or 0) <= (a["time_left_min"] or 0)]
             if ok:
                 a = min(ok, key=lambda a: cpu_busy.get(a["name"], 0))
                 PROCS[j["id"]] = launch(con, j, a, None)
+                take_token(j)
                 cpu_busy[a["name"]] = cpu_busy.get(a["name"], 0) + 1
             continue
         fits = []
@@ -162,6 +186,8 @@ def schedule(con, allocs):
             if j["gpu_type"] and j["gpu_type"].lower() not in (v["type"] + v["name"]).lower():
                 continue
             if (j["est_min"] or 0) > (v["left"] or 0) or v["excl"] or v["n"] >= v["cap"]:
+                continue
+            if j["grp"] and j["grp"] in v["groups"]:      # anti-affinity: one job of a group per GPU
                 continue
             free = v["total"] - v["used"] - MARGIN_GB
             if j["exclusive"] and (v["n"] > 0 or v["used"] > 3):
@@ -172,7 +198,10 @@ def schedule(con, allocs):
             continue
         free, an, gi = max(fits)
         PROCS[j["id"]] = launch(con, j, allocs[an], gi)
+        take_token(j)
         v = view[(an, gi)]
+        if j["grp"]:
+            v["groups"].add(j["grp"])
         v["n"] += 1
         v["used"] += j["gpu_mem"]
         v["excl"] |= bool(j["exclusive"])
@@ -208,13 +237,18 @@ def main():
             schedule(con, allocs)
             maybe_acquire(con, last_loss())
             maybe_release(con)
+            maybe_send(con)
             HEARTBEAT.write_text(f"{time.time()}\n")
         except Exception as e:   # noqa: BLE001  keep the daemon alive, but say so
             event(con, "daemon-error", repr(e)[:300], slack=True)
         if (HOME / "daemon.stop").exists():
             (HOME / "daemon.stop").unlink()
             event(con, "daemon", "stopped on request (running jobs keep running)")
-            PIDFILE.unlink(missing_ok=True)
+            try:                                  # only our own pid file (a newer daemon may own it already)
+                if PIDFILE.read_text().split()[0] == str(os.getpid()):
+                    PIDFILE.unlink()
+            except (OSError, IndexError):
+                pass
             return
         time.sleep(TICK)
 

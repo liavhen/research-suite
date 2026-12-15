@@ -28,6 +28,11 @@ Send the dispatcher session a message, or run `fwd submit` yourself. Give, per j
 | `batch_ladder` | e.g. `[64, 32, 16]`, substituted for `{batch}` in `cmd`; each OOM steps down one rung | none |
 | `priority`, `max_attempts`, `stall_min`, `notify_done`, `tag`, `requester`, `env` | | 0, 3, 30, false |
 
+**Spec-only keys (for large grids).**
+- `"group": "train"`: at most one job of the group per GPU. Use it so non-exclusive trainings never share a GPU.
+- `"token": "npz", "token_limit": 10, "token_release": "@<chain's last job>"`: at most 10 started holders whose release job has not ended. Use it to cap sample files on disk until they are scored. `token_release` may point forward in the spec.
+- Every job gets its own `MASTER_PORT` / `PET_MASTER_PORT`, so several `torchrun` jobs on one node don't collide.
+
 **Splitting into stages.** Split work into GPU stages and CPU stages linked by `after`, so a GPU never waits on a
 CPU phase. Example: sample (GPU) → ADM FID (CPU) → DINOv2 (short GPU).
 
@@ -51,7 +56,11 @@ fwd status [--tag cond3]  |  fwd show ID  |  fwd log ID  |  fwd cancel ID  |  fw
 - A job fails for good after `max_attempts` charged attempts.
 - Jobs that depend on a failed or cancelled job become `blocked`; `fwd release ID` re-queues them.
 - A running job whose log is silent for `stall_min` raises a `stall` event; nothing is killed automatically.
-- Slack gets: final failures, blocked jobs, stalls, lost allocations, daemon errors, and `notify_done` completions.
+- **Slack is rate-limited and consolidated** (`dispatch/digest.py`):
+  - **Urgent batch:** daemon errors, lost allocations and final failures, in one message at most every `urgent_min` (10).
+  - **Digest:** every `digest_min` (60), if anything happened. It covers the queue, per-tag progress with an ETA, and changes grouped by cause, and ends with a bottom line.
+  - Configure both via `config.json` `"slack"`.
+  - Never one message per event.
 
 ## For the supervising session
 1. Keep the daemon up: `fwd daemon status`; if it's dead, `fwd daemon start`.

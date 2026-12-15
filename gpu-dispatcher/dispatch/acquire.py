@@ -20,7 +20,7 @@ import json
 import re
 import time
 
-from dispatch.core import ACTIVE, config, event, sh
+from dispatch.core import ACTIVE, config, event, file_ready, sh
 from dispatch.gpus import mem_gib, rank
 
 COOLDOWN = {}   # gpu type -> time until which we don't retry it (its request stayed pending)
@@ -62,7 +62,8 @@ def ready_unplaced(con):
     """Ready (deps done) queued GPU jobs still waiting after the scheduler ran -> their max gpu_mem, count."""
     st = {r["id"]: r["status"] for r in con.execute("SELECT id, status FROM jobs")}
     need = [j for j in con.execute("SELECT * FROM jobs WHERE status='queued' AND kind='gpu'")
-            if all(st.get(d) == "done" for d in json.loads(j["deps"] or "[]"))]
+            if all(st.get(d) == "done" for d in json.loads(j["deps"] or "[]"))
+            and (not j["wait_file"] or file_ready(j["wait_file"]))]     # a job waiting on a file is not demand
     return (max((j["gpu_mem"] for j in need), default=0), len(need), need)
 
 
@@ -107,7 +108,7 @@ def maybe_acquire(con, last_loss):
                 continue
             name = f"auto-{t}-{jid}"
             con.execute("INSERT OR REPLACE INTO allocs (name, jobid, gpu_type, enabled, max_jobs_per_gpu, mode, auto, "
-                        "created) VALUES (?,?,?,1,4,'overlap',1,?)", (name, jid, t, time.time()))
+                        "created) VALUES (?,?,?,1,2,'overlap',1,?)", (name, jid, t, time.time()))
             event(con, "acquire", f"requested 1x {t} on {p['name']} (job {jid}) for {n} waiting job(s), "
                   f"max {mem_need:.0f} GiB", slack=True)
             return
