@@ -84,7 +84,8 @@ def db():
     acols = {r[1] for r in con.execute("PRAGMA table_info(allocs)")}
     for col, typ in (("mode", "TEXT DEFAULT 'overlap'"), ("step_args", "TEXT"), ("step_gpu", "INTEGER"),
                      ("step_mem", "REAL"), ("auto", "INTEGER DEFAULT 0"), ("created", "REAL"), ("idle_since", "REAL"),
-                     ("partition", "TEXT"), ("ran", "INTEGER DEFAULT 0"), ("drain", "INTEGER DEFAULT 0")):
+                     ("partition", "TEXT"), ("ran", "INTEGER DEFAULT 0"), ("drain", "INTEGER DEFAULT 0"),
+                     ("role", "TEXT")):
         if col not in acols:
             con.execute(f"ALTER TABLE allocs ADD COLUMN {col} {typ}")
     return con
@@ -230,6 +231,13 @@ def probe_alloc(con, a):
 
 
 # ---- launching -----------------------------------------------------------------------------------------------------
+def type_ok(gpu_type, *names):
+    """A job's gpu_type constraint ('' = any; 'PRO6000|H200' = either) against a GPU's type/name strings."""
+    types = [t for t in (gpu_type or "").lower().split("|") if t]
+    hay = " ".join(n or "" for n in names).lower()
+    return not types or any(t in hay for t in types)
+
+
 def attempt_files(j, tag=None):
     """Per-LAUNCH exit/step files, named by a unique launch tag (ms timestamp). Never reused, even after `fwd retry`
     resets the attempt counter, so an old exit file can never be mistaken for the running launch's."""

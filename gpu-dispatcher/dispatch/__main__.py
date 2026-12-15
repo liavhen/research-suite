@@ -174,7 +174,8 @@ def main():
     pr.add_argument("id", type=int)
     pr.add_argument("p", type=int)
     al = sub.add_parser("alloc")
-    al.add_argument("op", choices=["add", "list", "enable", "disable", "remove", "release"])
+    al.add_argument("op", choices=["add", "list", "enable", "disable", "remove", "release", "role"])
+    al.add_argument("--role", choices=["eval", "any"], help="op role: 'eval' = never hosts exclusive jobs")
     al.add_argument("name", nargs="?")
     al.add_argument("jobid", nargs="?")
     al.add_argument("--gpu-type")
@@ -271,6 +272,9 @@ def main():
         elif a.op in ("enable", "disable"):
             con.execute("UPDATE allocs SET enabled=? WHERE name=?", (int(a.op == "enable"), a.name))
             event(con, "alloc", f"{a.op}d {a.name}")
+        elif a.op == "role":
+            con.execute("UPDATE allocs SET role=? WHERE name=?", (None if a.role == "any" else a.role, a.name))
+            event(con, "alloc", f"{a.name}: role {a.role}")
         elif a.op == "remove":
             con.execute("DELETE FROM allocs WHERE name=?", (a.name,))
         elif a.op == "release":            # only allocations the dispatcher acquired itself

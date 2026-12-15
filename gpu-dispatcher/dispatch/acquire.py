@@ -24,7 +24,7 @@ import os
 import re
 import time
 
-from dispatch.core import ACTIVE, config, event, file_ready, mark_loss, sh
+from dispatch.core import ACTIVE, config, event, file_ready, mark_loss, sh, type_ok
 from dispatch.gpus import mem_gib, rank
 
 ACQ = {"none_found": 0.0}   # last time an armed acquisition found nothing it may request
@@ -191,7 +191,7 @@ def maybe_acquire(con, last_loss, force_type=None):
             continue
         # the new GPU must serve at least one waiting job: its gpu_type constraint and its memory
         if not force_type and not any(
-                (not j["gpu_type"] or j["gpu_type"].lower() in t.lower()) and mem_gib(t, c["mem"]) >= j["gpu_mem"]
+                type_ok(j["gpu_type"], t) and mem_gib(t, c["mem"]) >= j["gpu_mem"]
                 for j in waiting):
             continue
         for p in c["parts"]:                             # partitions in the configured order (e.g. priority first)

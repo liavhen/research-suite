@@ -17,7 +17,7 @@ import time
 
 from dispatch.core import (ACTIVE, HOME, LOGS, alive, attempt_files, classify, db, event, kill_job, launch,
                            probe_alloc, read_exit, file_ready)
-from dispatch.core import TERMINAL, last_loss, mark_loss
+from dispatch.core import TERMINAL, last_loss, mark_loss, type_ok
 from dispatch.digest import maybe_send
 from dispatch.gpus import rank as gpu_rank
 from dispatch.inspect_gpus import inspect
@@ -133,6 +133,7 @@ def gpu_view(con, allocs):
             continue
         for g in json.loads(a["probe"] or "[]"):
             view[(a["name"], g["index"])] = dict(total=g["total"], used=g["used"], n=0, excl=False, groups=set(),
+                                                 role=a.get("role"),
                                                  type=a["gpu_type"] or g["name"], name=g["name"],
                                                  cap=a["max_jobs_per_gpu"], left=a["time_left_min"])
     for j in running:
@@ -173,8 +174,9 @@ def schedule(con, allocs):
             tokens[j["token"]] = tokens.get(j["token"], 0) + 1
 
     def basic_ok(j, v):
-        return (not j["gpu_type"] or j["gpu_type"].lower() in (v["type"] + v["name"]).lower()) and \
-            (j["est_min"] or 0) <= (v["left"] or 0)
+        if j["exclusive"] and v.get("role") == "eval":
+            return False                                  # eval-only allocation: never a training
+        return type_ok(j["gpu_type"], v["type"], v["name"]) and (j["est_min"] or 0) <= (v["left"] or 0)
 
     # Pass 1 -- reservations. Each waiting exclusive job (priority order) claims one GPU: an empty one it fits now,
     # else the busy one that empties soonest. Lower/equal-priority jobs never use a claimed GPU; higher-priority jobs
@@ -262,7 +264,7 @@ def idle_alerts(con, allocs):
             IDLE_SINCE.pop(key, None)
             continue
         since = IDLE_SINCE.setdefault(key, now)
-        fit = [j for j in waiting if (not j["gpu_type"] or j["gpu_type"].lower() in (v["type"] + v["name"]).lower())
+        fit = [j for j in waiting if type_ok(j["gpu_type"], v["type"], v["name"])
                and v["total"] - v["used"] - MARGIN_GB >= j["gpu_mem"]]
         if fit and now - since > IDLE_ALERT_S and now - IDLE_ALERTED.get(key, 0) > 3600:
             IDLE_ALERTED[key] = now
