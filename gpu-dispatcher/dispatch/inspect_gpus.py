@@ -67,7 +67,7 @@ def inspect(con, act=True):
         pass
     now = time.time()
     jobs = {j["id"]: j for j in con.execute(f"SELECT * FROM jobs WHERE status IN {ACTIVE}")}
-    rows, problems, seen_jobs, state = [], [], {}, {"ts": now, "jobs": {}, "idle": {}, "stuck": {}}
+    rows, problems, seen_jobs, state = [], [], {}, {"ts": now, "jobs": {}, "idle": {}, "stuck": {}, "foreign": {}}
     for a in con.execute(f"SELECT * FROM allocs WHERE state='RUNNING' AND (enabled=1 OR name IN "
                          f"(SELECT alloc FROM jobs WHERE status IN {ACTIVE}))"):   # held allocs with jobs too
         if a["mode"] == "step":
@@ -103,9 +103,12 @@ def inspect(con, act=True):
             labels = []
             for p in procs:
                 j = jobs.get(p["job"]) if p["job"] else None
-                if p["job"] is None:
-                    problems.append(("foreign", f"{a['name']}:{idx}: pid {p['pid']} ({p['mem']:.0f} GiB) is not "
-                                                f"a fwd job", None))
+                if p["job"] is None:              # flag only if the same pid is seen twice (an exiting process has
+                    fkey = f"{a['name']}:{idx}:{p['pid']}"      # an unreadable environment for a moment)
+                    state.setdefault("foreign", {})[fkey] = prev.get("foreign", {}).get(fkey, 0) + 1
+                    if state["foreign"][fkey] >= 2:
+                        problems.append(("foreign", f"{a['name']}:{idx}: pid {p['pid']} ({p['mem']:.0f} GiB) is not "
+                                                    f"a fwd job", None))
                     labels.append(f"foreign:{p['pid']}")
                 elif j is None or (j["launch_tag"] and p["tag"] and p["tag"] != j["launch_tag"]):
                     kind = "orphan" if j is None else "duplicate"
@@ -138,6 +141,10 @@ def inspect(con, act=True):
                 row["jobs"].append((j, st))
                 still = con.execute("SELECT * FROM jobs WHERE id=?", (j["id"],)).fetchone()
                 exited = still is not None and read_exit(attempt_files(still)[0]) is not None
+                try:                                       # its log moved in the last 2 min: likely just finishing
+                    exited = exited or now - (LOGS / f"{j['id']}.log").stat().st_mtime < 120
+                except OSError:
+                    pass
                 if j["id"] not in seen_jobs and now - (j["started"] or now) > 300 and still and \
                         still["status"] in ACTIVE and not exited:   # it may have just finished (not reconciled yet)
                     problems.append(("missing", f"{key}: #{j['id']} {j['name']} has no process on its GPU", j["id"]))
