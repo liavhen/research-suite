@@ -78,7 +78,8 @@ def db():
     con.executescript(SCHEMA)
     cols = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
     for col, typ in (("wait_file", "TEXT"), ("producer", "INTEGER"), ("grp", "TEXT"), ("token", "TEXT"),
-                     ("token_limit", "INTEGER"), ("token_release", "INTEGER"), ("launch_tag", "TEXT")):   # migrations
+                     ("token_limit", "INTEGER"), ("token_release", "INTEGER"), ("launch_tag", "TEXT"),
+                     ("reserve", "INTEGER DEFAULT 0")):   # migrations
         if col not in cols:
             con.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
     acols = {r[1] for r in con.execute("PRAGMA table_info(allocs)")}

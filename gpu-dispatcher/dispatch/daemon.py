@@ -186,9 +186,11 @@ def schedule(con, allocs):
     # Pass 1 -- reservations. Each waiting exclusive job (priority order) claims one GPU: an empty one it fits now,
     # else the busy one that empties soonest. Lower/equal-priority jobs never use a claimed GPU; higher-priority jobs
     # use it only when no other GPU fits. So a training gets the next GPU that frees, and strict tiers hold.
+    # Non-exclusive jobs flagged "reserve" (urgent, large) claim a GPU the same way, so small lower-priority jobs
+    # cannot keep refilling the memory they need (starvation of big jobs by small ones).
     reserv = {}
     for j in queue:
-        if j["kind"] != "gpu" or not j["exclusive"]:
+        if j["kind"] != "gpu" or not (j["exclusive"] or j["reserve"]):
             continue
         cands = []
         for k, v in view.items():
@@ -196,7 +198,11 @@ def schedule(con, allocs):
                 continue
             if j["grp"] and j["grp"] in v["groups"]:
                 continue
-            cands.append((v["n"] > 0 or v["used"] > 3, v["n"], -gpu_rank(v["name"] or v["type"]), k))
+            if j["exclusive"]:
+                cands.append((v["n"] > 0 or v["used"] > 3, v["n"], -gpu_rank(v["name"] or v["type"]), k))
+            else:
+                free = v["total"] - v["used"] - MARGIN_GB
+                cands.append((free < j["gpu_mem"], -free, -gpu_rank(v["name"] or v["type"]), k))
         if cands:
             reserv[min(cands)[3]] = (j["id"], j["priority"])
 

@@ -249,6 +249,18 @@ class PolicyTest(unittest.TestCase):
         v = self.dae.gpu_view(self.con, self.allocs())[("g", 0)]
         self.assertEqual(v["used"], 30.0)                     # probe already includes it
 
+    def test_reserve_flag_stops_small_jobs_starving_a_big_urgent_one(self):
+        probe = [dict(index=0, name="H200", used=120.0, total=140.0, util=100.0)]
+        self.con.execute("INSERT INTO allocs (name, jobid, gpu_type, enabled, max_jobs_per_gpu, mode, probe, state, "
+                         "time_left_min, auto) VALUES ('h', 'h', 'H200', 1, 8, 'overlap', ?, 'RUNNING', 1e9, 1)",
+                         (json.dumps(probe),))
+        big = self.job("urgent_sample", age_min=1, gpu_mem=24)
+        small = self.job("small_dino", age_min=1, gpu_mem=10)
+        self.con.execute("UPDATE jobs SET priority=110, reserve=1, gpu_type='H200' WHERE id=?", (big,))
+        self.con.execute("UPDATE jobs SET priority=83 WHERE id=?", (small,))
+        self.dae.schedule(self.con, self.allocs())
+        self.assertEqual(self.launched, [])                 # 17 GiB free: the small job may NOT take it
+
     def test_evals_go_to_free_pool_gpu_not_training_gpu(self):
         self.alloc("pro_a", gpus=1)
         self.alloc("evalbox", gpus=1, auto=1)

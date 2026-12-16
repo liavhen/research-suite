@@ -32,7 +32,7 @@ from dispatch.core import ACTIVE, HOME, LOGS, TERMINAL, alive, db, event, kill_j
 
 FIELDS = ("name", "requester", "tag", "cwd", "cmd", "env", "kind", "gpu_mem", "exclusive", "gpu_type", "cpus",
           "est_min", "priority", "deps", "batch_ladder", "max_attempts", "stall_min", "notify_done", "status",
-          "wait_file", "producer", "grp", "token", "token_limit")
+          "wait_file", "producer", "grp", "token", "token_limit", "reserve")
 
 
 def add_job(con, d, names):
@@ -56,7 +56,8 @@ def add_job(con, d, names):
                if d.get("after_file") else None,
                producer=(names[d["producer"][1:]] if isinstance(d.get("producer"), str) and d["producer"].startswith("@")
                          else (int(d["producer"]) if d.get("producer") else None)),
-               grp=d.get("group"), token=d.get("token"), token_limit=d.get("token_limit"))
+               grp=d.get("group"), token=d.get("token"), token_limit=d.get("token_limit"),
+               reserve=int(bool(d.get("reserve"))))
     if row["batch_ladder"] and "{batch}" not in row["cmd"]:
         sys.exit("--batch-ladder needs a {batch} placeholder in --cmd")
     if not Path(row["cwd"]).is_dir():
