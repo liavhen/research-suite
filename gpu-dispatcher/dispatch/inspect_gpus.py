@@ -67,7 +67,7 @@ def inspect(con, act=True):
         pass
     now = time.time()
     jobs = {j["id"]: j for j in con.execute(f"SELECT * FROM jobs WHERE status IN {ACTIVE}")}
-    rows, problems, seen_jobs, state = [], [], {}, {"ts": now, "jobs": {}, "idle": {}, "stuck": {}, "foreign": {}}
+    rows, problems, seen_jobs, state = [], [], {}, {"ts": now, "jobs": {}, "idle": {}, "stuck": {}, "foreign": {}, "missing": {}}
     for a in con.execute(f"SELECT * FROM allocs WHERE state='RUNNING' AND (enabled=1 OR name IN "
                          f"(SELECT alloc FROM jobs WHERE status IN {ACTIVE}))"):   # held allocs with jobs too
         if a["mode"] == "step":
@@ -147,7 +147,11 @@ def inspect(con, act=True):
                     pass
                 if j["id"] not in seen_jobs and now - (j["started"] or now) > 300 and still and \
                         still["status"] in ACTIVE and not exited:   # it may have just finished (not reconciled yet)
-                    problems.append(("missing", f"{key}: #{j['id']} {j['name']} has no process on its GPU", j["id"]))
+                    mk = str(j["id"])                      # twice in a row: some stages leave the GPU (CPU phase)
+                    state.setdefault("missing", {})[mk] = prev.get("missing", {}).get(mk, 0) + 1
+                    if state["missing"][mk] >= 2:
+                        problems.append(("missing", f"{key}: #{j['id']} {j['name']} has no process on its GPU",
+                                         j["id"]))
                 if st.get("loss") in ("nan", "inf", "-inf") or (st.get("loss") or "").lower() in ("nan", "inf"):
                     problems.append(("nan", f"#{j['id']} {j['name']}: loss {st['loss']}", j["id"]))
                 if (pj.get("step") is not None and st.get("step") is not None and now - pj.get("ts", now) >= 480
