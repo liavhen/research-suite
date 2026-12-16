@@ -63,7 +63,7 @@ Only GPUs Slurm assigned to the allocation are used or inspected (GRES IDX ↔ d
 | class | detected by (last attempt's log tail / exit) | action |
 |---|---|---|
 | preempted | step cancelled, "DUE TO PREEMPTION/TIME LIMIT", the allocation is gone, or the step vanished with no exit code | requeue, not charged as an attempt (gives up after 10 preemptions) |
-| oom | CUDA out of memory | next `batch_ladder` rung; without a ladder, `gpu_mem` ×1.5 (so it lands on a GPU with more free memory); requeue |
+| oom | CUDA out of memory | next `batch_ladder` rung AND `gpu_mem` ×1.5 (on shared GPUs an OOM is usually the neighbours, so it must land where there is real headroom); requeue |
 | transient | Stale file handle, No CUDA GPUs, NCCL, I/O, EOFError, … | requeue (charged) |
 | killed | `Killed` / host OOM-kill | requeue (charged) |
 | code | a Python exception not listed above | **failed, no retry**: the supervisor reads the log and tells the requester |

@@ -53,11 +53,11 @@ def finish(con, j, rc):
         attempts += 1
         if cls == "oom":
             ladder = json.loads(j["batch_ladder"]) if j["batch_ladder"] else []
-            if ladder and j["batch_idx"] < len(ladder) - 1:
+            upd["gpu_mem"] = min(j["gpu_mem"] * 1.5, 135)     # always ask for more headroom: on a shared GPU the
+            if ladder and j["batch_idx"] < len(ladder) - 1:     # OOM is usually the neighbours, not the batch
                 upd["batch_idx"] = j["batch_idx"] + 1
-                upd["note"] = f"OOM -> batch {ladder[j['batch_idx'] + 1]}"
+                upd["note"] = f"OOM -> batch {ladder[j['batch_idx'] + 1]}, gpu_mem {upd['gpu_mem']:.0f} GiB"
             else:
-                upd["gpu_mem"] = min(j["gpu_mem"] * 1.5, 135)
                 upd["note"] = f"OOM -> gpu_mem {upd['gpu_mem']:.0f} GiB"
         if attempts >= j["max_attempts"]:
             status = "failed"
