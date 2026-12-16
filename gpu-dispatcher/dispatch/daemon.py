@@ -134,7 +134,7 @@ def gpu_view(con, allocs):
             continue
         for g in json.loads(a["probe"] or "[]"):
             view[(a["name"], g["index"])] = dict(total=g["total"], used=g["used"], n=0, excl=False, groups=set(),
-                                                 role=a.get("role"),
+                                                 role=a.get("role"), probed=a.get("probed") or 0,
                                                  type=a["gpu_type"] or g["name"], name=g["name"],
                                                  cap=a["max_jobs_per_gpu"], left=a["time_left_min"])
     for j in running:
@@ -147,7 +147,7 @@ def gpu_view(con, allocs):
             v["guest"] = True                     # a non-exclusive job already shares this GPU
         if j["grp"]:
             v["groups"].add(j["grp"])
-        if time.time() - (j["started"] or 0) < RAMP_MIN * 60:   # still loading: its memory may not show yet
+        if (j["started"] or 0) > v["probed"] - 30:   # started after the last probe saw it: not in "used" yet
             v["used"] += j["gpu_mem"]
     return view
 

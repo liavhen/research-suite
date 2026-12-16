@@ -239,6 +239,16 @@ class PolicyTest(unittest.TestCase):
         self.assertIn(("eval_12step", "pool", 0), self.launched)
         self.assertIn(("noise_train", "freed", 0), self.launched)
 
+    def test_running_job_seen_by_probe_is_not_double_counted(self):
+        probe = [dict(index=0, name="PRO6000", used=30.0, total=96.0, util=90.0)]
+        self.con.execute("INSERT INTO allocs (name, jobid, gpu_type, enabled, max_jobs_per_gpu, mode, probe, state, "
+                         "time_left_min, auto, probed) VALUES ('g', 'g', 'PRO6000', 1, 8, 'overlap', ?, 'RUNNING', "
+                         "1e9, 1, ?)", (json.dumps(probe), time.time()))
+        r = self.job("running_eval", status="running", gpu_mem=30)
+        self.con.execute("UPDATE jobs SET alloc='g', gpu=0, started=? WHERE id=?", (time.time() - 120, r))
+        v = self.dae.gpu_view(self.con, self.allocs())[("g", 0)]
+        self.assertEqual(v["used"], 30.0)                     # probe already includes it
+
     def test_evals_go_to_free_pool_gpu_not_training_gpu(self):
         self.alloc("pro_a", gpus=1)
         self.alloc("evalbox", gpus=1, auto=1)
