@@ -154,8 +154,12 @@ def inspect(con, act=True):
                                          j["id"]))
                 if st.get("loss") in ("nan", "inf", "-inf") or (st.get("loss") or "").lower() in ("nan", "inf"):
                     problems.append(("nan", f"#{j['id']} {j['name']}: loss {st['loss']}", j["id"]))
+                try:                                   # the log itself must also be silent since the last check
+                    log_quiet = (LOGS / f"{j['id']}.log").stat().st_mtime < pj.get("ts", now)
+                except OSError:
+                    log_quiet = True
                 if (pj.get("step") is not None and st.get("step") is not None and now - pj.get("ts", now) >= 480
-                        and st["step"] <= pj["step"] and pj.get("launch") == j["launch_tag"]):
+                        and st["step"] <= pj["step"] and pj.get("launch") == j["launch_tag"] and log_quiet):
                     problems.append(("no-progress", f"#{j['id']} {j['name']}: step {st['step']} unchanged for "
                                                     f"{(now - pj['ts']) / 60:.0f} min", j["id"]))
                 st["launch"] = j["launch_tag"]
