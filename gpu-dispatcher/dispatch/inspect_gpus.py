@@ -20,7 +20,7 @@ import re
 import shlex
 import time
 
-from dispatch.core import ACTIVE, HOME, LOGS, event, sh
+from dispatch.core import ACTIVE, HOME, LOGS, attempt_files, event, read_exit, sh
 
 STATE = HOME / "inspect_state.json"
 STEP_RE = re.compile(r"\bstep\s*[:=]?\s*(\d+)", re.I)
@@ -136,9 +136,10 @@ def inspect(con, act=True):
                 st["ts"] = now
                 state["jobs"][str(j["id"])] = st
                 row["jobs"].append((j, st))
-                still = con.execute("SELECT status FROM jobs WHERE id=?", (j["id"],)).fetchone()
+                still = con.execute("SELECT * FROM jobs WHERE id=?", (j["id"],)).fetchone()
+                exited = still is not None and read_exit(attempt_files(still)[0]) is not None
                 if j["id"] not in seen_jobs and now - (j["started"] or now) > 300 and still and \
-                        still[0] in ACTIVE:                # re-check: it may have finished during the probe
+                        still["status"] in ACTIVE and not exited:   # it may have just finished (not reconciled yet)
                     problems.append(("missing", f"{key}: #{j['id']} {j['name']} has no process on its GPU", j["id"]))
                 if st.get("loss") in ("nan", "inf", "-inf") or (st.get("loss") or "").lower() in ("nan", "inf"):
                     problems.append(("nan", f"#{j['id']} {j['name']}: loss {st['loss']}", j["id"]))
@@ -159,9 +160,10 @@ def inspect(con, act=True):
 def table(rows, problems):
     """Per-GPU table: GPU, job, step, it/s, loss, memory, utilization, status."""
     lines = [f"{'GPU':24} {'job':34} {'step':>7} {'it/s':>5} {'loss':>8} {'mem GiB':>10} {'util':>5}  status"]
-    flags = {}
-    for kind, msg, _ in problems:
-        flags.setdefault(":".join(msg.split(":")[:2]), []).append(kind)
+    flags = {}                                  # GPU-level problems only (job-level ones go on the job's row)
+    for kind, msg, jid in problems:
+        if jid is None:
+            flags.setdefault(":".join(msg.split(":")[:2]), []).append(kind)
     keys = set()
     for r in rows:
         key = f"{r['alloc']}:{r['gpu']}"
@@ -171,7 +173,8 @@ def table(rows, problems):
         for i, (j, st) in enumerate(jobs):
             name = f"#{j['id']} {j['name']}"[:34] if j else ("(no job)" if not r["procs"] else ",".join(r["procs"]))
             jf = [k for k, m, jid in problems if j and jid == j["id"]]
-            status = "PROBLEM: " + ",".join(sorted(set(f + jf))) if (f or jf) else "OK"
+            gf = f if i == 0 else []
+            status = "PROBLEM: " + ",".join(sorted(set(gf + jf))) if (gf or jf) else "OK"
             mem = f"{r['used']:.1f}/{r['total']:.0f}" if i == 0 else ""
             util = f"{r['util']:.0f}%" if i == 0 else ""
             lines.append(f"{key if i == 0 else '':24} {name:34} {str(st.get('step', '-')):>7} "
