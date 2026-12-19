@@ -14,7 +14,7 @@ Everything cluster-specific comes from $FWD_HOME/config.json (nothing here is cl
     "partitions": [{"name": "fast", "account": "lab"}, {"name": "public"}],   # tried in this order
     "cpus": 8, "mem": "64G", "time": "3-00:00:00",
     "max_auto_allocs": 4, "pending_timeout_min": 5, "idle_release_min": 30,
-    "skip_types": ["mig"],              # substrings of types never requested (MIG slices, display GPUs)
+    "skip_types": ["mig"],              # types never requested: substring, or "=T" for exactly T ("=L4" keeps L40)
     "exclude_nodes": []                 # nodes never requested (e.g. GPU isolation/mapping broken there)
   }
 Allocations are held by `sbatch --wrap 'sleep infinity'` with ONE GPU each (an overlap step then sees exactly that
@@ -30,6 +30,11 @@ from dispatch.gpus import mem_gib, rank
 
 ACQ = {"none_found": 0.0}   # last time an armed acquisition found nothing it may request
 COOLDOWN = {}   # gpu type -> time until which we don't retry it (its request stayed pending)
+
+
+def skip_match(s, t):
+    """skip_types entry s matches gpu type t: "=T" exactly, otherwise as a substring (case-insensitive)."""
+    return t.lower() == s[1:].lower() if s.startswith("=") else s.lower() in t.lower()
 
 
 def _blocks():
@@ -189,7 +194,7 @@ def maybe_acquire(con, last_loss, force_type=None):
     if force_type:                                   # explicit request (fwd acquire --now --type T)
         order = [t for t in order if t.lower() == force_type.lower()]
     for t in order:
-        if any(s.lower() in t.lower() for s in c["skip"]) or COOLDOWN.get(t, 0) > time.time():
+        if any(skip_match(s, t) for s in c["skip"]) or COOLDOWN.get(t, 0) > time.time():
             continue
         # the new GPU must serve at least one waiting job: its gpu_type constraint and its memory
         if not force_type and not any(

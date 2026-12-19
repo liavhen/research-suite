@@ -72,11 +72,13 @@ Only GPUs Slurm assigned to the allocation are used or inspected (GRES IDX ↔ d
 - A job fails for good after `max_attempts` charged attempts.
 - Jobs that depend on a failed or cancelled job become `blocked`; `fwd release ID` re-queues them.
 - A running job whose log is silent for `stall_min` raises a `stall` event; nothing is killed automatically.
-- **Slack is rate-limited and consolidated** (`dispatch/digest.py`):
-  - **Urgent batch:** daemon errors, lost allocations and final failures, in one message at most every `urgent_min` (10).
-  - **Digest:** every `digest_min` (60), if anything happened. It covers the queue, per-tag progress with an ETA, and changes grouped by cause, and ends with a bottom line.
-  - Configure both via `config.json` `"slack"`.
-  - Never one message per event.
+- **Slack: one executive summary per burst of activity** (`dispatch/digest.py`), never per event, never on a timer:
+  - **Trigger (milestones only):** a batch submitted, a whole tag complete, a final failure, an allocation lost/started, a daemon error. Single job starts/ends and deliberate releases never trigger. The first event opens a
+    `window_min` (15) window; everything in it goes into ONE message.
+  - **Message:** headline (GPUs held · busy · idle), what changed per tag (submitted / started / finished, with
+    run time, pace and ETA; failures in plain English), holdings (every allocation and GPU and what it runs, idle
+    flagged), and a bottom line (e.g. idle GPUs while jobs wait = over-asking or a placement problem).
+  - Configure via `config.json` `"slack": {"window_min": 15}`.
 
 ## For the supervising session
 1. Keep the daemon up: `fwd daemon status`; if it's dead, `fwd daemon start`.

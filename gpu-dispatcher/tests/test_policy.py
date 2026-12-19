@@ -277,5 +277,25 @@ class PolicyTest(unittest.TestCase):
         self.assertNotEqual(a, b)
 
 
+    def test_retry_unblocks_jobs_blocked_by_its_failure(self):
+        a = self.job("sample", status="cancelled")
+        b = self.job("dino")
+        self.con.execute("UPDATE jobs SET deps=? WHERE id=?", (json.dumps([a]), b))
+        self.dae.block_orphans(self.con)
+        self.assertEqual(self.con.execute("SELECT status FROM jobs WHERE id=?", (b,)).fetchone()[0], "blocked")
+        self.con.commit()
+        import dispatch.__main__ as cli
+        cli = importlib.reload(cli)
+        argv = sys.argv
+        sys.argv = ["fwd", "retry", str(a)]
+        try:
+            cli.main()
+        finally:
+            sys.argv = argv
+        con = self.core.db()
+        self.assertEqual(con.execute("SELECT status FROM jobs WHERE id=?", (a,)).fetchone()[0], "queued")
+        self.assertEqual(con.execute("SELECT status FROM jobs WHERE id=?", (b,)).fetchone()[0], "queued")
+
+
 if __name__ == "__main__":
     unittest.main()

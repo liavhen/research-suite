@@ -85,7 +85,7 @@ The queue's view is not proof. Always check what really runs on each GPU:
   4. the job's checkpoint directory is being written (check its path when the first checkpoint is due).
 - **While jobs run,** the daemon runs the same inspection every 15 min. It scancels stray copies of our own jobs, and posts `anomaly` events: missing, duplicate, orphan, idle, stuck, no-progress, nan.
   - Handle each anomaly on the spot.
-  - Report anomalies to the requester. Slack carries them as batched urgent alerts.
+  - Report anomalies to the requester. Slack carries them in the next activity summary (≤5 min).
 - **Report as a per-GPU table:** GPU | job | step | it/s | memory | util | status.
 
 ## 4. Handling events (the daemon has already applied the automatic part)
@@ -123,6 +123,11 @@ Keep the user informed in short status tables with one row per run and one colum
 - **Git:** don't commit or push the requesters' repositories.
 
 ## 7. Gotchas learned the hard way
+- **Never release a GPU before its replacement is RUNNING.** `sinfo` "free" GPUs can be reserved for higher-priority pending jobs (your request then sits on reason `Priority`). A PRO6000→H200 swap once lost 2 slots for 40 min.
+- **Long `--time` blocks backfill.** A 3-day `sleep infinity` request cannot slip into gaps before a reservation; an 8–9 h limit often starts at once. Restore the long limit afterwards.
+- **`skip_types` matches substrings** ("L4" also skips L40); use `=L4` for an exact type. The per-type retry cooldown lives in memory and is cleared by a daemon restart.
+- **Exclusive vs shared trainings.** A non-exclusive training also attracts every later eval to its GPU (once dropped to 1/3 speed). Make it non-exclusive only to start early, then set it back.
+- **Check that a request is current before acting.** Cross-session messages (especially via a remote bridge) can arrive a day late. Ask for a timestamp, check the referenced jobs/files are still pending, and scope queue-DB edits by job id, never by tag alone (tags repeat across days).
 - **Never `scancel` an allocation by its raw job id.** Use `fwd alloc release NAME`, which refuses while a job runs there. A pending request can start in the seconds between your check and your cancel; this killed a resumed training once.
 - **Some nodes are broken for us:** a GPU busy with someone else despite Slurm assigning it, or steps rejected ("Invalid node name"). Release that allocation and add the node to `acquire.exclude_nodes`.
 - **Leaky device cgroups.** Some nodes show other jobs' GPUs to your steps. The probe keeps only the GPUs Slurm assigned: `scontrol show job -d` IDX = device minor, matched to the visible GPU through its PCI bus. Without this, jobs land on someone else's GPU.
@@ -130,7 +135,7 @@ Keep the user informed in short status tables with one row per run and one colum
   - Two daemons at once launch duplicates.
   - Launch files are tagged per launch, so a retried job never inherits an old exit code.
 - **Acquisition counts only jobs that could run now.** A job waiting on `after_file` is not demand.
-- **Slack stays quiet.** Digest plus batched urgent alerts, never per event; users find per-event alerts unbearable.
+- **Slack stays quiet.** One concise summary per milestone (batch submitted or complete, final failure, allocation lost; 15-min window): changes, pace/ETA, every GPU held and what it runs, bottom line. No timer digests, never per event.
 - **NFS negative caching.** A file written on another node can look missing for a long time after you looked it up once. The daemon trusts `srun`'s return code, uses per-attempt exit files, and lists the directory before reading.
 - **`srun --overlap` GPU visibility.**
   - An overlap step sees the allocation's GPUs only when no other non-overlap step holds them. A 2-GPU non-overlap step blocks overlap access to them.

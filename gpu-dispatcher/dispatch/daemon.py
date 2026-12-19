@@ -322,6 +322,12 @@ def main():
             allocs = {a["name"]: dict(a) for a in con.execute("SELECT * FROM allocs")}
             if time.time() - last_probe > PROBE_EVERY:
                 for a in allocs.values():
+                    if not a["enabled"]:               # draining: no probe, but notice when it is gone (an
+                        rc, out, err = sh(f"squeue -h -j {a['jobid']} -o %T")   # intended release, not a loss)
+                        if (rc == 0 and not out.strip()) or "Invalid job id" in (err + out):
+                            con.execute("DELETE FROM allocs WHERE name=?", (a["name"],))
+                            event(con, "release", f"{a['name']} released (it was draining)")
+                        continue
                     if a["enabled"]:
                         was = a["state"]
                         probe_alloc(con, a)

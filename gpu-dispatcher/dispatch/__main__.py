@@ -253,6 +253,10 @@ def main():
                     print(f"#{i}: still running")
                     continue
                 con.execute("UPDATE jobs SET status='queued', attempts=0, failure=NULL, ended=NULL WHERE id=?", (i,))
+                for d in con.execute("SELECT id, deps, producer FROM jobs WHERE status='blocked'").fetchall():
+                    if i in json.loads(d["deps"] or "[]") or d["producer"] == i:   # its block was this job's failure
+                        con.execute("UPDATE jobs SET status='queued', note=NULL WHERE id=?", (d["id"],))
+                        print(f"#{d['id']}: unblocked (waits on #{i})")
             elif a.c == "hold":
                 con.execute("UPDATE jobs SET status='held' WHERE id=? AND status='queued'", (i,))
             else:
