@@ -13,6 +13,7 @@ import json
 import re
 import os
 import socket
+import sqlite3
 import sys
 import time
 
@@ -213,8 +214,11 @@ def schedule(con, allocs):
         if not token_ok(j):
             continue
         if j["kind"] == "cpu":
+            # a CPU job's gpu_type (optional) pins it to allocations of that type/label, e.g. to keep ADM off a
+            # training's allocation whose CPUs the trainer needs
             ok = [a for a in allocs.values() if a["enabled"] and a["state"] == "RUNNING"
-                  and cpu_busy.get(a["name"], 0) < 6 and (j["est_min"] or 0) <= (a["time_left_min"] or 0)]
+                  and cpu_busy.get(a["name"], 0) < 6 and (j["est_min"] or 0) <= (a["time_left_min"] or 0)
+                  and (not j["gpu_type"] or type_ok(j["gpu_type"], a["gpu_type"] or ""))]
             if ok:
                 a = min(ok, key=lambda a: cpu_busy.get(a["name"], 0))
                 PROCS[j["id"]] = launch(con, j, a, None)
@@ -350,6 +354,18 @@ def main():
                 inspect(con)                       # on-node health check (dispatch/inspect_gpus.py)
             maybe_send(con)
             HEARTBEAT.write_text(f"{time.time()}\n")
+        except sqlite3.OperationalError as e:   # e.g. a transient "disk I/O error" on a network filesystem:
+            import traceback; traceback.print_exc()   # to daemon.log
+            try:                                 # drop the connection and reopen it next tick instead of crashing
+                con.close()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(TICK)
+            con = db()
+            try:
+                event(con, "daemon-error", f"db error, reconnected: {e!r}"[:300])
+            except sqlite3.OperationalError:
+                pass
         except Exception as e:   # noqa: BLE001  keep the daemon alive, but say so
             event(con, "daemon-error", repr(e)[:300], slack=True)
         if (HOME / "daemon.stop").exists():

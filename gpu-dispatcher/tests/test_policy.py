@@ -297,5 +297,20 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(con.execute("SELECT status FROM jobs WHERE id=?", (b,)).fetchone()[0], "queued")
 
 
+    def test_idle_auto_alloc_kept_while_evals_wait_on_a_running_training(self):
+        self.alloc("auto-a", auto=1)
+        self.con.execute("UPDATE allocs SET idle_since=? WHERE name='auto-a'", (time.time() - 3600,))
+        trainer = self.job("train", status="running")
+        ev = self.job("eval", wait_file=os.path.join(self.tmp.name, "ckpt_later.pt"))
+        self.con.execute("UPDATE jobs SET producer=? WHERE id=?", (trainer, ev))
+        self.acq.maybe_release(self.con)
+        self.assertIn("auto-a", self.allocs())                       # evals are coming: keep the GPU
+        self.con.execute("UPDATE jobs SET status='done' WHERE id=?", (trainer,))
+        self.con.execute("UPDATE jobs SET status='done' WHERE id=?", (ev,))
+        self.con.execute("UPDATE allocs SET idle_since=? WHERE name='auto-a'", (time.time() - 3600,))
+        self.acq.maybe_release(self.con)
+        self.assertNotIn("auto-a", self.allocs())                    # nothing left: released
+
+
 if __name__ == "__main__":
     unittest.main()

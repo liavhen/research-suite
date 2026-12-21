@@ -247,6 +247,11 @@ def drain_for_training(con, waiting, c):
 def maybe_release(con):
     c = cfg()
     _, n_ready, _ = ready_unplaced(con)
+    # work that is coming: queued GPU jobs waiting on a file whose producer still runs (e.g. evals of a training's
+    # next checkpoint). Not "ready", but releasing now would strand them; keep the GPUs until that work is gone.
+    upcoming = con.execute(
+        f"SELECT COUNT(*) FROM jobs j JOIN jobs p ON p.id = j.producer WHERE j.status='queued' AND j.kind='gpu' "
+        f"AND j.wait_file IS NOT NULL AND p.status IN {ACTIVE + ('queued',)}").fetchone()[0]
     for a in con.execute("SELECT * FROM allocs WHERE auto=1 AND state='RUNNING'").fetchall():
         busy = con.execute(f"SELECT COUNT(*) FROM jobs WHERE alloc=? AND status IN {ACTIVE}", (a["name"],)).fetchone()[0]
         if not a["enabled"] and a["drain"] and not busy:         # drained for a training: give the quota back now
@@ -256,7 +261,7 @@ def maybe_release(con):
             event(con, "release", f"{a['name']} drained and released: its quota goes to a waiting training",
                   slack=True)
             continue
-        if busy or n_ready:
+        if busy or n_ready or upcoming:
             con.execute("UPDATE allocs SET idle_since=NULL WHERE name=?", (a["name"],))
             continue
         if not a["idle_since"]:
