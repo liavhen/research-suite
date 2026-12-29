@@ -8,6 +8,7 @@ inside them, on one GPU each (CUDA_VISIBLE_DEVICES = index inside the step), or 
 Stdlib only: run with any python3.
 """
 import json
+from glob import escape as glob_escape
 import os
 import re
 import shlex
@@ -103,6 +104,47 @@ def file_ready(path, settle_s=60):
         return False
 
 
+def npz_rows(path):
+    """Length of the first array of an .npz, from its header only; 0 if the file is missing, partial or unreadable."""
+    import ast
+    import struct
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z, z.open(z.namelist()[0]) as f:
+            if f.read(6) != b"\x93NUMPY":
+                return 0
+            v1 = f.read(2)[0] == 1
+            n = struct.unpack("<H", f.read(2))[0] if v1 else struct.unpack("<I", f.read(4))[0]
+            return ast.literal_eval(f.read(n).decode("latin1"))["shape"][0]
+    except (OSError, ValueError, KeyError, IndexError, SyntaxError, struct.error, zipfile.BadZipFile):
+        return 0
+
+
+def job_output(j):
+    """What a job must have written, from config.json "outputs": [{"cmd": regex with named groups, "file": template,
+    "rows": template (.npz only), "defaults": {...}, "live": suffix glob, "live_s": seconds}]. None = no rule, else
+    dict(path, complete, live): live = its progress file changed recently, so some copy of the job is still running."""
+    for r in config().get("outputs") or []:
+        m = re.search(r["cmd"], j["cmd"])
+        if not m:
+            continue
+        g = {**r.get("defaults", {}), **{k: v for k, v in m.groupdict().items() if v is not None}}
+        path = Path(j["cwd"]) / r["file"].format(**g)
+        try:
+            names = os.listdir(path.parent)        # fresh READDIR, see read_exit
+        except OSError:
+            names = []
+        complete = path.name in names and (not r.get("rows") or npz_rows(path) == int(r["rows"].format(**g)))
+        live = False
+        for p in path.parent.glob(glob_escape(path.name) + r["live"]) if r.get("live") else []:
+            try:
+                live |= time.time() - p.stat().st_mtime < r.get("live_s", 900)
+            except OSError:
+                pass
+        return dict(path=path, complete=complete, live=live)
+    return None
+
+
 LOSS = HOME / "last_capacity_loss"
 
 
@@ -175,25 +217,58 @@ def parse_minutes(s):
     return int(d) * 1440 + h * 60 + m + sec / 60
 
 
+SNAP, SNAP_TTL = {"t": 0.0, "rows": {}}, 100.0   # one squeue for all allocations, shared by every caller
+GPU_IDX = {}   # slurm job id -> GPU indices (cached while the allocation runs)
+
+
+def slurm_jobs(fresh=False):
+    """{job id: dict(state, left, node, cpus, reason)} of all our Slurm jobs from ONE cached squeue call, or None if
+    the controller did not answer (callers must then keep what they know, not assume the job is gone)."""
+    if fresh or time.time() - SNAP["t"] > SNAP_TTL:
+        rc, out, _ = sh("squeue --me -h -o '%i|%T|%L|%N|%C|%r'")
+        if rc != 0:
+            return None
+        rows = [line.split("|", 5) for line in out.splitlines() if line.count("|") >= 5]
+        SNAP.update(t=time.time(), rows={r[0].strip(): dict(zip(("state", "left", "node", "cpus", "reason"), r[1:]))
+                                         for r in rows})
+    return SNAP["rows"]
+
+
 def allocated_gpu_idx(jobid):
     """Set of GPU indices (device minors) Slurm assigned to the allocation, from `scontrol show job -d`; empty if
     unknown (then every visible GPU is used)."""
+    if GPU_IDX.get(jobid):
+        return GPU_IDX[jobid]
     rc, out, _ = sh(f"scontrol show job -d {jobid}")
     idx = set()
     for spec in re.findall(r"GRES=\S*?gpu[^ ]*?\(IDX:([0-9,\-]+)\)", out):
         for part in spec.split(","):
             lo, _, hi = part.partition("-")
             idx.update(range(int(lo), int(hi or lo) + 1))
+    GPU_IDX[jobid] = idx
     return idx
 
 
-def probe_alloc(con, a):
-    """Slurm state + per-GPU memory as seen INSIDE an overlap step (indices = CUDA indices in the step)."""
-    rc, out, _ = sh(f"squeue -h -j {a['jobid']} -o '%T|%L|%N'")
-    if rc != 0 or not out.strip():
+def probe_alloc(con, a, deep=True):
+    """Slurm state (shared squeue snapshot) and, if deep, per-GPU memory as seen INSIDE an overlap step (indices = CUDA
+    indices in the step). A deep probe launches a Slurm step, so the daemon does it rarely."""
+    jobs = slurm_jobs()
+    if jobs is not None and str(a["jobid"]) not in jobs and a["state"] != "GONE":
+        jobs = slurm_jobs(fresh=True)              # allocation newer than the snapshot, or really gone
+    if jobs is None:
+        return None                                # controller unreachable: keep the last known state
+    row = jobs.get(str(a["jobid"]))
+    if row is None:
+        GPU_IDX.pop(a["jobid"], None)
         con.execute("UPDATE allocs SET state='GONE', probed=? WHERE name=?", (time.time(), a["name"]))
         return None
-    state, left, node = out.strip().split("|")
+    state, left, node = row["state"], row["left"], row["node"]
+    if state != "RUNNING":
+        GPU_IDX.pop(a["jobid"], None)              # a requeued job may come back on other GPUs
+    elif not deep:
+        con.execute("UPDATE allocs SET state=?, time_left_min=?, node=? WHERE name=?",
+                    (state, parse_minutes(left), node, a["name"]))
+        return json.loads(a["probe"] or "[]")
     gpus = []
     if state == "RUNNING" and a.get("mode") == "step":
         # A GPU that overlap steps cannot see (held by the allocation's own steps): reached by a regular

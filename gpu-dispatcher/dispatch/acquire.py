@@ -25,7 +25,7 @@ import os
 import re
 import time
 
-from dispatch.core import ACTIVE, config, event, file_ready, mark_loss, sh, type_ok
+from dispatch.core import ACTIVE, config, event, file_ready, mark_loss, sh, slurm_jobs, type_ok
 from dispatch.gpus import mem_gib, rank
 
 ACQ = {"none_found": 0.0}   # last time an armed acquisition found nothing it may request
@@ -58,6 +58,7 @@ def block_partition(part, seconds=3600):
 
 def unblock_partition(part):
     """One of our allocations in `part` ended: our per-user quota there has room again."""
+    ACQ["last_try"] = 0.0                            # capacity changed: the next attempt need not wait
     b = _blocks()
     if b.pop(part, None) is not None:
         _save_blocks(b)
@@ -164,8 +165,7 @@ def maybe_acquire(con, last_loss, force_type=None):
                   f"are requeued from their checkpoints", slack=True)
             pending = []
             continue
-        rc, why, _ = sh(f"squeue -h -j {a['jobid']} -o %r")
-        why = why.strip()
+        why = ((slurm_jobs() or {}).get(str(a["jobid"])) or {}).get("reason", "").strip()
         if re.search(r"QOSMax|QOSGrp|AssocMax|AssocGrp|MaxGRESPerUser|MaxTRESPerUser|MaxCpuPerUser", why):
             sh(f"scancel {a['jobid']}")               # a per-user/account LIMIT: waiting will not help
             block_partition(a["partition"] or "?")
@@ -189,6 +189,9 @@ def maybe_acquire(con, last_loss, force_type=None):
     armed = force_type or c["trigger"] == "always" or lost or (c["trigger"] == "backlog" and backlog)
     if not armed or (n == 0 and not force_type):
         return
+    if not force_type and time.time() - ACQ.get("last_try", 0) < 120:   # sinfo/sbatch at most every 2 min
+        return
+    ACQ["last_try"] = time.time()
     free = free_gpus(c["parts"])
     order = sorted({t for (_, t) in free}, key=lambda t: rank(t, c["prio"]))
     if force_type:                                   # explicit request (fwd acquire --now --type T)

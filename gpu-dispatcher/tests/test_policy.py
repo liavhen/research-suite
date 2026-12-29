@@ -21,18 +21,26 @@ class Cluster:
     def __init__(self):
         self.free = {("fast", "H200"): 0, ("public", "PRO6000"): 3, ("public", "L40"): 5}
         self.submitted, self.cancelled, self.reason, self.next_id = [], [], {}, 1000
+        self.running, self.down, self.calls, self.sinfo = [], False, [], 0
 
     def sh(self, cmd, timeout=60):
         if cmd.startswith("sinfo"):
+            self.sinfo += 1
             lines = [f"{p} gpu:{t}:8 gpu:{t}:{8 - n}(IDX:0) mixed" for (p, t), n in self.free.items()]
             return 0, "\n".join(lines), ""
         if cmd.startswith("sbatch"):
             self.next_id += 1
             self.submitted.append(cmd)
             return 0, f"{self.next_id}\n", ""
-        if cmd.startswith("squeue -h -j") and "%r" in cmd:
-            jid = cmd.split()[3]
-            return 0, self.reason.get(jid, "Resources") + "\n", ""
+        self.calls.append(cmd.split()[0])
+        if cmd.startswith("squeue --me"):
+            if self.down:
+                return 1, "", "Unable to contact slurm controller"
+            ids = [str(1001 + i) for i in range(len(self.submitted))]
+            rows = [f"{i}|PENDING|1:00||8|{self.reason.get(i, 'Resources')}" for i in ids if i not in self.cancelled]
+            return 0, "\n".join(rows + [f"{i}|RUNNING|UNLIMITED|n1|8|None" for i in self.running]), ""
+        if cmd.startswith("srun"):
+            return 0, "0, GPU, 1024, 98304, 0, 00000000:01:00.0\n@@MINOR", ""
         if cmd.startswith("scancel"):
             self.cancelled.append(cmd.split()[1])
             return 0, "", ""
@@ -50,7 +58,8 @@ class PolicyTest(unittest.TestCase):
         self.acq = importlib.reload(dispatch.acquire)
         self.dae = importlib.reload(dispatch.daemon)
         self.cl = Cluster()
-        self.core.sh = self.acq.sh = self.cl.sh
+        self.core.sh = self.acq.sh = self.dae.sh = self.cl.sh
+        self.core.SNAP_TTL = 0.0
         self.launched = []
 
         def fake_launch(con, j, a, gpu):
@@ -83,6 +92,112 @@ class PolicyTest(unittest.TestCase):
 
     def allocs(self):
         return {a["name"]: dict(a) for a in self.con.execute("SELECT * FROM allocs")}
+
+    # tests: interrupted jobs
+    def sample(self, rows=0, part_age=None, status="queued", started=None):
+        """A sampling job with an output rule; optionally its npz (rows) and progress file already on disk."""
+        import numpy as np
+        d = Path(self.tmp.name, "s"); d.mkdir(exist_ok=True)
+        cfg = json.loads(Path(self.tmp.name, "config.json").read_text())
+        cfg["outputs"] = [{"cmd": r"sample .*-n (?P<n>\d+)(?:.* --seed (?P<seed>\d+))?.*--tag (?P<tag>\S+)", "file":
+                           "s/{tag}-n{n}-seed{seed}.npz", "rows": "{n}", "defaults": {"seed": "0"}, "live": ".part*"}]
+        Path(self.tmp.name, "config.json").write_text(json.dumps(cfg))
+        if rows:
+            np.savez(d / "x-n100-seed0.npz", np.zeros((rows, 2, 2, 3), "uint8"))
+        if part_age is not None:
+            (d / "x-n100-seed0.npz.part0of1.npz").write_text("p")
+            os.utime(d / "x-n100-seed0.npz.part0of1.npz", (time.time() - part_age,) * 2)
+        jid = self.job("x:sample", status=status)
+        self.con.execute("UPDATE jobs SET cwd=?, cmd='sample -n 100 --tag x', alloc='a1', gpu=0, launch_tag='t', "
+                         "started=? WHERE id=?", (self.tmp.name, started, jid))
+        self.dae.PROCS.clear(); self.dae.LOST.clear()
+        return jid
+
+    def ended(self, jid, srun_rc, exit_file=None):
+        class P:
+            def poll(self):
+                return srun_rc
+        self.dae.PROCS[jid] = P()
+        f = self.core.attempt_files(dict(id=jid, launch_tag="t"))[0]
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if exit_file is not None:
+            f.write_text(f"{exit_file} 1 n1")
+        self.dae.reconcile(self.con, self.allocs())                    # starts the 60 s grace period, if any
+        if jid in self.dae.LOST:
+            self.dae.LOST[jid] -= 61
+            self.dae.reconcile(self.con, self.allocs())
+        return self.con.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()[0]
+
+    def test_srun_exit_0_without_exit_file_is_an_interruption(self):
+        self.assertEqual(self.ended(self.sample(status="running", started=1), 0), "queued")      # 27 Dec: was "done"
+
+    def test_finished_sample_is_done(self):
+        self.assertEqual(self.ended(self.sample(rows=100, status="running", started=1), 0, 0), "done")
+
+    def test_exit_0_with_too_few_images_is_retried_then_fails(self):
+        jid = self.sample(rows=64, status="running", started=1)
+        self.assertEqual(self.ended(jid, 0, 0), "queued")
+        self.con.execute("UPDATE jobs SET status='running', attempts=max_attempts-1 WHERE id=?", (jid,))
+        self.dae.LOST.clear()
+        self.assertEqual(self.ended(jid, 0, 0), "failed")
+
+    def test_job_without_output_rule_still_finishes(self):
+        jid = self.job("plain", status="running")
+        self.con.execute("UPDATE jobs SET launch_tag='t', alloc='a1' WHERE id=?", (jid,))
+        self.assertEqual(self.ended(jid, 0, 0), "done")
+
+    def test_no_second_copy_while_the_old_one_still_saves(self):
+        self.alloc("a1")
+        jid = self.sample(part_age=300, started=1)
+        self.dae.schedule(self.con, self.allocs())
+        self.assertEqual(self.launched, [])
+        os.utime(Path(self.tmp.name, "s", "x-n100-seed0.npz.part0of1.npz"), (time.time() - 2000,) * 2)
+        self.dae.schedule(self.con, self.allocs())                     # stopped saving: resume it
+        self.assertEqual(len(self.launched), 1)
+
+    def test_sample_finished_by_its_lost_copy_is_not_rerun(self):
+        self.alloc("a1")
+        jid = self.sample(rows=100, started=1)
+        self.dae.schedule(self.con, self.allocs())
+        self.assertEqual(self.launched, [])
+        self.assertEqual(self.con.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()[0], "done")
+
+    # tests: load on the Slurm controller
+    def test_one_squeue_serves_all_allocations(self):
+        self.core.SNAP_TTL = 100.0
+        for n in "123":
+            self.alloc("a" + n)
+        self.cl.running = ["91", "92", "93"]
+        for a in self.allocs().values():
+            self.core.probe_alloc(self.con, a, deep=False)
+        self.assertEqual(self.cl.calls, ["squeue"])                    # and no srun/scontrol for a shallow probe
+        self.assertEqual({a["state"] for a in self.allocs().values()}, {"RUNNING"})
+        self.assertTrue(all(json.loads(a["probe"]) for a in self.allocs().values()))    # GPUs still known
+
+    def test_unreachable_controller_does_not_lose_allocations(self):
+        self.alloc("a1")
+        self.cl.down = True
+        self.core.probe_alloc(self.con, self.allocs()["a1"])
+        self.assertEqual(self.allocs()["a1"]["state"], "RUNNING")
+        self.cl.down = False                                           # answers again, and the job is not there
+        self.core.probe_alloc(self.con, self.allocs()["a1"])
+        self.assertEqual(self.allocs()["a1"]["state"], "GONE")
+
+    def test_finished_job_marks_its_allocation_for_a_fresh_probe(self):
+        self.alloc("a1")
+        jid = self.job("s1", status="running")
+        self.con.execute("UPDATE jobs SET alloc='a1', launch_tag='t', host='elsewhere' WHERE id=?", (jid,))
+        self.core.attempt_files(dict(id=jid, launch_tag="t"))[0].parent.mkdir(parents=True, exist_ok=True)
+        self.core.attempt_files(dict(id=jid, launch_tag="t"))[0].write_text("0 1 n1")
+        self.dae.reconcile(self.con, self.allocs())
+        self.assertEqual(self.dae.DIRTY, {"a1"})
+
+    def test_acquisition_attempts_are_throttled(self):
+        self.job("eval1", age_min=15)
+        self.cl.free = {}
+        for _ in range(5):
+            self.acq.maybe_acquire(self.con, last_loss=0)
+        self.assertEqual(self.cl.sinfo, 1)
 
     # tests
     def test_backlog_triggers_acquisition_of_best_free_type(self):

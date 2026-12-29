@@ -19,14 +19,16 @@ import time
 
 from dispatch.core import (ACTIVE, HOME, LOGS, alive, attempt_files, classify, db, event, kill_job, launch,
                            probe_alloc, read_exit, file_ready)
-from dispatch.core import TERMINAL, last_loss, mark_loss, sh, type_ok
+from dispatch.core import TERMINAL, job_output, last_loss, mark_loss, sh, slurm_jobs, type_ok
 from dispatch.digest import maybe_send
 from dispatch.gpus import rank as gpu_rank
 from dispatch.inspect_gpus import inspect
-INSPECT_EVERY, LAST_INSPECT = 15 * 60, [0.0]
+INSPECT_EVERY, LAST_INSPECT = 30 * 60, [0.0]
 from dispatch.acquire import maybe_acquire, maybe_release, overflow_active, unblock_partition
 
-TICK, PROBE_EVERY, RAMP_MIN, MARGIN_GB, MAX_PREEMPT = 20, 60, 5, 3.0, 10
+TICK, PROBE_EVERY, RAMP_MIN, MARGIN_GB, MAX_PREEMPT = 20, 120, 5, 3.0, 10   # a tick alone never contacts Slurm
+DEEP_EVERY = 600   # s between nvidia-smi probes of an allocation (each one is a Slurm step)
+DIRTY = set()      # allocations where a job just ended: re-probe before placing the next one
 PIDFILE, HEARTBEAT = HOME / "daemon.pid", HOME / "heartbeat"
 PROCS = {}   # job id -> Popen (to reap our children)
 
@@ -70,6 +72,14 @@ def finish(con, j, rc):
           slack=terminal)
 
 
+def alloc_cpus(a):
+    """CPUs of an allocation: CPU jobs are packed up to this many requested CPUs (oversubscribing thrashes)."""
+    try:
+        return int((slurm_jobs() or {})[str(a["jobid"])]["cpus"])
+    except (KeyError, ValueError):
+        return 24                                  # unknown (squeue hiccup): old behaviour, ~6 jobs of 4 CPUs
+
+
 LOST = {}   # job id -> time its srun was first seen gone without an exit code (after a daemon restart)
 
 
@@ -83,9 +93,11 @@ def reconcile(con, allocs):
         if p is not None:
             r = p.poll()
             if r is not None:
-                finished, rc = True, (r if r >= 0 else None)
+                # srun also returns 0 when Slurm drops the allocation ("Timed out waiting for job step"), so only
+                # run_job.sh's exit file proves the command ended; without one after 60 s the job was interrupted
+                finished, rc = True, (r if r > 0 else read_exit(exitf))
                 if rc is None:
-                    rc = read_exit(exitf)
+                    finished = time.time() - LOST.setdefault(j["id"], time.time()) > 60
         else:
             rc = read_exit(exitf)
             finished = rc is not None
@@ -94,11 +106,20 @@ def reconcile(con, allocs):
             if not finished and gone:
                 t0 = LOST.setdefault(j["id"], time.time())
                 finished = time.time() - t0 > 60
+        if finished and rc == 0:
+            out = job_output(j)
+            if out and not out["complete"]:         # exit 0 without its output: wait 60 s for the file system
+                if time.time() - LOST.setdefault(j["id"], time.time()) <= 60:
+                    continue
+                rc = 1
+                with open(LOGS / f"{j['id']}.log", "a") as fh:
+                    fh.write(f"\nRuntimeError: exit 0, but {out['path']} is missing or incomplete\n")
         if finished:
             if rc is None:
                 kill_job(j)                     # srun gone: make sure the step is gone too
             PROCS.pop(j["id"], None)
             LOST.pop(j["id"], None)
+            DIRTY.add(j["alloc"])
             finish(con, j, rc)
             continue
         log = LOGS / f"{j['id']}.log"
@@ -153,11 +174,23 @@ def gpu_view(con, allocs):
     return view
 
 
+def may_restart(con, j):
+    """A job that ran before may still be running unseen (Slurm can lose track of a live step), or have finished that
+    way. Never start a second copy: both would write the same files."""
+    out = job_output(j)
+    if out and out["complete"]:
+        con.execute("UPDATE jobs SET status='done', exit_code=0, ended=?, failure=NULL WHERE id=?", (time.time(), j["id"]))
+        event(con, "done", f"{j['name']}: finished by its interrupted run", j["id"])
+        return False
+    return not (out and out["live"])
+
+
 def schedule(con, allocs):
     st = {r["id"]: r["status"] for r in con.execute("SELECT id, status FROM jobs")}
     queue = [j for j in con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY priority DESC, id")
              if all(st.get(d) == "done" for d in json.loads(j["deps"] or "[]"))
              and (not j["wait_file"] or file_ready(j["wait_file"]))]
+    queue = [j for j in queue if not j["started"] or may_restart(con, j)]
     if not queue:
         return
     view = gpu_view(con, allocs)
@@ -207,9 +240,9 @@ def schedule(con, allocs):
         if cands:
             reserv[min(cands)[3]] = (j["id"], j["priority"])
 
-    cpu_busy = {a: 0 for a in allocs}
+    cpu_busy = {a: 0 for a in allocs}            # CPUs used by running CPU jobs, per allocation
     for r in con.execute(f"SELECT alloc, cpus FROM jobs WHERE status IN {ACTIVE} AND kind='cpu'"):
-        cpu_busy[r["alloc"]] = cpu_busy.get(r["alloc"], 0) + 1
+        cpu_busy[r["alloc"]] = cpu_busy.get(r["alloc"], 0) + (r["cpus"] or 1)
     for j in queue:
         if not token_ok(j):
             continue
@@ -217,13 +250,14 @@ def schedule(con, allocs):
             # a CPU job's gpu_type (optional) pins it to allocations of that type/label, e.g. to keep ADM off a
             # training's allocation whose CPUs the trainer needs
             ok = [a for a in allocs.values() if a["enabled"] and a["state"] == "RUNNING"
-                  and cpu_busy.get(a["name"], 0) < 6 and (j["est_min"] or 0) <= (a["time_left_min"] or 0)
+                  and cpu_busy.get(a["name"], 0) + (j["cpus"] or 1) <= alloc_cpus(a)
+                  and (j["est_min"] or 0) <= (a["time_left_min"] or 0)
                   and (not j["gpu_type"] or type_ok(j["gpu_type"], a["gpu_type"] or ""))]
             if ok:
                 a = min(ok, key=lambda a: cpu_busy.get(a["name"], 0))
                 PROCS[j["id"]] = launch(con, j, a, None)
                 take_token(j)
-                cpu_busy[a["name"]] = cpu_busy.get(a["name"], 0) + 1
+                cpu_busy[a["name"]] = cpu_busy.get(a["name"], 0) + (j["cpus"] or 1)
             continue
         fits = []
         for (an, gi), v in view.items():
@@ -324,26 +358,33 @@ def main():
     while True:
         try:
             allocs = {a["name"]: dict(a) for a in con.execute("SELECT * FROM allocs")}
-            if time.time() - last_probe > PROBE_EVERY:
+            reconcile(con, allocs)
+            due = time.time() - last_probe > PROBE_EVERY
+            if due or DIRTY or any(a["enabled"] and not a["state"] for a in allocs.values()):
                 for a in allocs.values():
                     if not a["enabled"]:               # draining: no probe, but notice when it is gone (an
-                        rc, out, err = sh(f"squeue -h -j {a['jobid']} -o %T")   # intended release, not a loss)
-                        if (rc == 0 and not out.strip()) or "Invalid job id" in (err + out):
+                        jobs = slurm_jobs()        # intended release, not a loss)
+                        if jobs is not None and str(a["jobid"]) not in jobs:
                             con.execute("DELETE FROM allocs WHERE name=?", (a["name"],))
                             event(con, "release", f"{a['name']} released (it was draining)")
                         continue
                     if a["enabled"]:
                         was = a["state"]
-                        probe_alloc(con, a)
+                        deep = (a["name"] in DIRTY or was != "RUNNING" or a["probe"] in (None, "[]")
+                                or time.time() - (a["probed"] or 0) > DEEP_EVERY)
+                        if not (due or deep):
+                            continue
+                        probe_alloc(con, a, deep)
                         now = con.execute("SELECT state FROM allocs WHERE name=?", (a["name"],)).fetchone()[0]
                         if was and was != now and now != "RUNNING" and not (a.get("auto") and was == "PENDING"):
                             if was == "RUNNING":
                                 mark_loss()
                                 unblock_partition(a.get("partition") or "")   # our quota there freed up
                             event(con, "alloc", f"{a['name']} ({a['jobid']}): {was} -> {now}", slack=True)
-                last_probe = time.time()
+                DIRTY.clear()
+                if due:
+                    last_probe = time.time()
                 allocs = {a["name"]: dict(a) for a in con.execute("SELECT * FROM allocs")}
-            reconcile(con, allocs)
             block_orphans(con)
             schedule(con, allocs)
             idle_alerts(con, allocs)
